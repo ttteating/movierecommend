@@ -1,4 +1,5 @@
 from typing import Literal
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 import os
 
@@ -9,6 +10,7 @@ from tortoise.expressions import Q
 from app.auth import get_current_user
 from app.celery_app import celery_app
 from app.models import MovieCategory, MovieInfo, RecommendationEvent, RecommendationItem, User
+from app.rating_aggregation import enrich_rating_summaries
 from app.redis_cache import cache_delete, cache_get, cache_set, cache_set_checked
 
 router = APIRouter()
@@ -64,7 +66,7 @@ async def _recommendation_result(user_id: int):
     cache_key = f"recommendation:{user_id}:latest"
     cached = await cache_get(cache_key)
     if cached is not None:
-        return cached
+        return await _filter_negative_feedback(user_id, cached)
     latest = await RecommendationItem.filter(user_id=user_id).order_by("-generated_at", "-recommendationid").first()
     if latest is None:
         result = {"code": 200, "request_id": None, "items": []}
@@ -102,7 +104,21 @@ async def _recommendation_result(user_id: int):
     ]
     result = {"code": 200, "request_id": latest.request_id, "items": items}
     await cache_set(cache_key, result, ttl=300)
-    return result
+    return await _filter_negative_feedback(user_id, result)
+
+
+async def _filter_negative_feedback(user_id: int, result: dict) -> dict:
+    """Filter persisted feedback even when Redis contains an older result."""
+    hidden_ids = set(await RecommendationEvent.filter(
+        recommendation__user_id=user_id,
+        event_type="not_interested",
+        created_at__gte=datetime.now(timezone.utc) - timedelta(
+            days=int(os.getenv("RECOMMENDATION_FEEDBACK_LOOKBACK_DAYS", "90")),
+        ),
+    ).values_list("recommendation__movie_id", flat=True))
+    return {**result, "items": [
+        item for item in result["items"] if item["movieid"] not in hidden_ids
+    ]}
 
 
 @router.get("/result")
@@ -177,8 +193,9 @@ async def get_similar_movies(movieid: int, limit: int = Query(10, ge=1, le=50)):
         deleted_at=None,
     ).values(
         "movieid", "moviename", "picture", "averating", "numrating",
-        "web_numrating", "releasetime",
+        "web_numrating", "web_averating", "releasetime",
     )
+    await enrich_rating_summaries(candidates)
     ranked = []
     for row in candidates:
         candidate_set = similarity_sets[row["movieid"]]
@@ -211,4 +228,6 @@ async def record_event(data: RecommendEvent, current_user: User = Depends(get_cu
     if item is None or not await MovieInfo.filter(movieid=data.movieid, deleted_at=None).exists():
         raise HTTPException(status_code=404, detail="找不到当前用户的有效推荐记录")
     await RecommendationEvent.create(recommendation_id=item.recommendationid, event_type=data.event_type)
+    if data.event_type == "not_interested":
+        await cache_delete(f"recommendation:{current_user.userid}:latest")
     return {"code": 200, "msg": "事件已记录"}

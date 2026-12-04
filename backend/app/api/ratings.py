@@ -177,7 +177,7 @@ async def submit_ratings(
                 site_average = float(aggregate["average"]) if aggregate else None
                 site_count = int(aggregate["count"]) if aggregate else 0
                 movie.site_averating = site_average
-                movie.numrating = site_count
+                movie.numrating = max(int(movie.web_numrating or 0), 0) + site_count
                 movie.averating = blend_movie_rating(
                     movie.web_averating,
                     site_average,
