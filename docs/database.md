@@ -1,5 +1,5 @@
 # 数据库结构说明
-本文档描述当前`movierecommend` MySQL 数据库。业务 schema 由`backend/migrations/0001_schema_upgrade.sql`创建，Tortoise ORM 定义位于 `backend/app/models.py`。当前数据库还有 Aerich 迁移元数据表 `aerich`。
+本文档描述当前`movierecommend` MySQL 数据库。基础业务 schema 由`backend/migrations/0001_schema_upgrade.sql`创建；电影评分融合字段与存量回填由 `backend/migrations/0004_movie_rating_blend.sql` 升级，电影分类关系软删除与新业务表排序规则由 `backend/migrations/0005_moviecategory_soft_delete.sql` 升级。Tortoise ORM 定义位于 `backend/app/models.py`。当前数据库还有 Aerich 迁移元数据表 `aerich`。
 
 升级备注：`user`、`adminuser` 的 `token_version` 由 `backend/migrations/0003_auth_token_version.sql` 在字段缺失时添加；API 启动不会自动执行此迁移。执行及验证说明见 `docs/mock-data-run.md` 的“数据库结构升级提示”。
 
@@ -68,14 +68,17 @@ adminuser ——< adminoperationlog
 | `releasetime` | date | 是 | 上映日期。 |
 | `director` / `leadactors` | varchar(1000) | 是 | 导演和主演文本。 |
 | `picture` | varchar(1000) | 是 | 图片地址或者存储引用。 |
-| `averating` | double(11,1) | 是 | 电影资料里的平均分；需要和站内用户评分口径区分。 |
-| `numrating` | int | 是 | 电影资料里的评分人数；需要明确其数据来源。 |
+| `averating` | double(11,1) | 是 | 对外展示的综合评分；按爬虫基准与站内评分融合。 |
+| `numrating` | int | 是 | 站内评分人数，不包含爬虫来源的投票人数。 |
+| `web_averating` | double | 是 | 最近一次保留的爬虫来源评分基准。 |
+| `web_numrating` | int | 是 | 爬虫来源的投票人数，仅用于来源信息及人气排序。 |
+| `site_averating` | double | 是 | 当前 `personalratings` 明细聚合出的站内均分。 |
 | `description` | varchar(1000) | 是 | 简介。 |
 | `typelist` | varchar(255) | 是 | 原始逗号分隔类型，保留用于兼容；规范关系看 `moviecategory`。 |
 | `updated_at` | datetime(6) | 否 | 更新时间。 |
 | `deleted_at` | datetime(6) | 是 | 电影软删除时间。 |
 
-约束：PK `movieid`，IDX `idx_movieinfo_rating(averating)`、`idx_movieinfo_popularity(numrating)`、`idx_movieinfo_release(releasetime)`、`idx_movieinfo_deleted_at(deleted_at)`。业务列表默认过滤 `deleted_at IS NOT NULL` 的电影；历史评分和反馈仍然保留。
+约束：PK `movieid`，IDX `idx_movieinfo_rating(averating)`、`idx_movieinfo_popularity(numrating)`、`idx_movieinfo_web_numrating(web_numrating)`、`idx_movieinfo_release(releasetime)`、`idx_movieinfo_deleted_at(deleted_at)`。业务列表默认过滤 `deleted_at IS NOT NULL` 的电影；历史评分和反馈仍然保留。综合分公式为 `(web_averating * 20 + site_averating * numrating) / (20 + numrating)`，写入现有一位小数字段；没有站内评分时沿用爬虫评分，没有爬虫评分时使用站内均分。`20` 是爬虫评分对应的先验权重，定义于 `backend/app/rating_aggregation.py`。
 
 ### `personalratings`：站内用户评分
 保存注册用户当前有效评分，每个用户对每部电影最多一条。修改评分是更新当前记录，不保留每次修改历史。
@@ -85,13 +88,13 @@ adminuser ——< adminoperationlog
 | `ratingid` | bigint | 否 | PK，自增评分记录 ID。 |
 | `userid` | int | 否 | FK → `user.userid`。 |
 | `movieid` | int | 否 | FK → `movieinfo.movieid`。 |
-| `rating` | int | 否 | 1–10 分。 |
+| `rating` | int | 否 | 1–5 分；站内评分范围。 |
 | `rated_at` | datetime(6) | 否 | 当前评分时间，按 UTC 存储。 |
 | `timestamp` | char(10) | 是 | 旧 Unix 时间戳字段，作为兼容/审计字段暂留；新逻辑使用 `rated_at`。 |
 
-约束：PK `ratingid`，UQ `uk_personalratings_user_movie(userid, movieid)`，FK `fk_personalratings_user`、`fk_personalratings_movie`，删除规则均为 RESTRICT，CK `chk_personalratings_rating` 限制 1–10，IDX `idx_personalratings_movie_rating(movieid, rating)`、`idx_personalratings_user_rated(userid, rated_at)`。
+约束：PK `ratingid`，UQ `uk_personalratings_user_movie(userid, movieid)`，FK `fk_personalratings_user`、`fk_personalratings_movie`，删除规则均为 RESTRICT，CK `chk_personalratings_rating` 限制 1–5，IDX `idx_personalratings_movie_rating(movieid, rating)`、`idx_personalratings_user_rated(userid, rated_at)`。从旧 0–5 约束升级时先检查没有 0 分记录，再执行 `backend/migrations/0002_personalratings_one_to_five.sql`；迁移不会删除评分。
 
-ALS 模型反馈可以从 `(userid, movieid, rating)` 读取。导出到 Spark 前需要确定是否过滤软删除用户/电影；当前表不包含独立的评分变更事件。
+ALS 模型反馈从 `(userid, movieid, rating, rated_at)` 读取，使用显式反馈；训练只使用 `personalratings`，按 `user.deleted_at`、`movieinfo.deleted_at` 排除软删除实体，不按 `user.status` 过滤，也不使用收藏行为。当前表不包含独立的评分变更事件，因此 `rated_at` 时间切分不能还原评分修改前的历史快照。
 
 ### `trainingdataset`：离线训练数据集元信息
 | 字段 | 类型 | 可空 | 说明 |
@@ -270,7 +273,7 @@ ALS 模型反馈可以从 `(userid, movieid, rating)` 读取。导出到 Spark �
 | 管理操作量 | `adminoperationlog` | 按管理员、操作类型、目标和 UTC 时间范围聚合。 |
 
 ## 数据处理接口注意事项
-- ALS 模型评分源以 `personalratings` 的当前有效评分为基准；如果合并外部数据，再读取 `trainingrating` 并在 Spark 侧构造不冲突的用户索引。应用用户表为空的时候，不能把外部评分伪造成站内用户评分。
+- 当前 ALS 评分源仅为 `personalratings` 的当前有效评分；本项目配置不合并 `trainingrating`，也不使用 `userfavorite` 作为隐式反馈。应用用户表为空时不能把外部评分伪造成站内用户评分。
 - 电影 ID 由导入数据提供。外部数据集的电影 ID 必须先映射到 `movieinfo.movieid`；不能确认映射时应在导入侧保留外部电影键并隔离未匹配行，当前 schema 尚无通用电影映射表。
 - `movieinfo.averating/numrating` 和 `personalratings` 聚合结果可能来自不同来源；下游报表和推荐特征必须标注使用哪一种口径。
 - 训练任务、数据快照版本、评估指标、模型文件位置、任务状态和模型发布/回滚不由当前业务表管理。其持久化位置与 Celery/Spark 任务约定需要另行确认；Redis 只作为任务消息代理、短期状态缓存。

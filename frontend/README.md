@@ -1,85 +1,59 @@
-﻿# 鏅哄奖 路 澶ф暟鎹數褰辨帹鑽愮郴缁燂紙鍓嶇锛?
-鍩轰簬 **Spark ALS 鍗忓悓杩囨护 + Node.js/FastAPI + MySQL** 鐨勭數褰辨帹鑽愮郴缁熷墠绔〉闈€傞浂渚濊禆銆佺函闈欐€侊紝鐩存帴瀵规帴浠撳簱 [ttteating/movierecommend](https://github.com/ttteating/movierecommend.git) 鐨?FastAPI 鍚庣锛坄api_contract.md` 鍏ㄩ儴 16 涓帴鍙ｏ級锛屽唴缃潵鑷?`database/dumps/movierecommend.sql` 鐪熷疄鐢靛奖鏁版嵁鐨?Mock 婕旂ず妯″紡锛屾湭鍚姩鍚庣涔熻兘瀹屾暣婕旂ず鍏ㄩ儴涓氬姟娴佺▼銆?
-## 鉁?鍔熻兘涓€瑙?
-| 妯″潡 | 鍔熻兘 |
-|---|---|
-| 棣栭〉绮鹃€?| 65vh 宸ㄥ箷杞挱锛堢缉鐣ュ浘鑱斿姩 + 5s 鑷姩杞挱 + 娓愭檿閬僵锛夈€?8 澶ф爣鍑嗗垎绫昏兌鍥婅繃婊ゃ€佹í鍚戞粦鍔ㄦ捣鎶ヨ建锛坰croll-snap + 椤电爜鎸囩ず鍣?1/5 + 宸﹀彸绠ご锛夈€佷竴鍛ㄥ彛纰戞 Top 10锛堟偓鍋滄捣鎶ラ瑙堬級銆佺儹闂ㄥ奖璇勭簿閫?|
-| 鐧诲綍 / 娉ㄥ唽 | 鍙屾爮鍝佽川鍗＄墖锛堝乏瑙嗚鎷艰创澧?+ 鍙宠〃鍗曞尯锛夈€佽处鍙峰瘑鐮佺櫥褰?/ 鏂扮敤鎴锋敞鍐?Tab 骞虫粦鍒囨崲銆佸瘑鐮佹樉闅愩€佸崗璁彁绀恒€佹敞鍐屾垚鍔?馃帀 鍔ㄦ晥鍗＄墖 + 3 绉掕嚜鍔ㄨ烦杞櫥褰?|
-| 鐢靛奖璇︽儏 | 璞嗙摚寮忎笁鏍忓竷灞€锛堟捣鎶ユ斁澶ч瑙?/ 瀵兼紨路涓绘紨路绫诲瀷路涓婃槧鏃ユ湡路ID 鍏冩暟鎹?/ 绯荤粺缁煎悎璇勫垎 + 浜旀槦鏄熺骇 + 5鏄焴1鏄熷垎甯冩潯褰㈠浘 + 濂戒簬 X% 鍚岀被鍨嬬墖锛夈€佹兂鐪?鐪嬭繃鏀惰棌鑳跺泭銆佸唴宓屼簲鏄熸墦鍒嗗櫒锛堝緢宸?杈冨樊/杩樿/鎺ㄨ崘/鍔涜崘锛夈€佸揩閫熻繛璇勬í婊戞潯锛堟壒閲忔暟缁勬彁浜わ級銆佸墽鎯呯畝浠嬨€佺浉浼煎奖鐗囥€?鍐欑煭璇? |
-| 涓€ф墦鍒嗭紙鍐峰惎鍔級 | 闅忔満 10 閮ㄧ數褰变簲鏄熸墦鍒嗐€佽繘搴︽潯銆佹崲涓€鎵广€佹壒閲忓啓鍏?personalratings銆佽瘎鍒嗘垚鍔?馃帀 闈㈡澘 + 鉁ㄧ偣鍑昏繖閲屼负鎮ㄦ帹鑽愮數褰?|
-| 鐚滀綘鍠滄锛圓I 鎺ㄨ崘锛?| Spark 涓夋鍔犺浇鍔ㄦ晥锛堣鍙栬瘎鍒?鈫?ALS 鐭╅樀鍒嗚В 鈫?Top 10 鍖归厤锛夈€乀op 3 鐒︾偣妯粦璧板粖锛堟帹鑽愭寚鏁?鍖归厤搴︼級銆佸畬鏁?Top 10 鎺ㄨ崘鐭╅樀锛圱OP 1-10 娓愬彉鎺掑悕鍕嬬珷锛夈€佹洕鍏?鐐瑰嚮/涓嶆劅鍏磋叮浜嬩欢涓婃姤銆侀噸鏂扮敓鎴?|
-| 涓汉涓績 | 鎴戠殑璧勬枡銆佷慨鏀瑰瘑鐮併€佹垜鐨勮瘎鍒嗭紙鍙敼鍒嗭級銆佹垜鐨勬敹钘忥紙鎯崇湅/宸茬湅/鍏ㄩ儴锛?|
-| 鎼滅储 | 椤堕儴鑳跺泭鎼滅储 + 鍒嗙被绛涢€夈€佽瘎鍒?鐑害/涓婃槧鏃堕棿鎺掑簭銆佸垎椤?|
-| 鍏朵粬 | 澶村儚寰界珷 + 娆㈣繋鎮紝{username}銆佹墍鏈夋捣鎶?onerror 浼橀泤闄嶇骇鍗犱綅銆侀《閮ㄦ瘺鐜荤拑椤舵爮婊氬姩娓愬彉銆佸湪绾?婕旂ず鍙屾ā寮忚嚜鍔ㄦ帰娴?|
+# Movie Recommend Frontend
 
-## 馃搧 鐩綍缁撴瀯
+This directory contains the static Vue-free frontend for the movie recommendation demo. It uses browser JavaScript and can run without a build step.
 
-```text
-frontend/
-鈹溾攢鈹€ index.html          # 椤甸潰楠ㄦ灦锛堜晶杈规爮/椤舵爮/寮圭獥/鎶藉眽/鐏/Spark 鍔ㄦ晥灞傦級
-鈹溾攢鈹€ css/
-鈹?  鈹斺攢鈹€ style.css       # 鍏ㄩ儴鏍峰紡锛堟洔鐭抽粦 #0F1014 + 鐞ョ弨姗?#FF5C38 + 娴佸厜閲?#F5C518锛?鈹溾攢鈹€ js/
-鈹?  鈹溾攢鈹€ config.js       # 鈽?鍏ㄥ眬閰嶇疆锛氬悗绔湴鍧€銆佹暟鎹ā寮忋€?8 澶у垎绫婚『搴?鈹?  鈹溾攢鈹€ mock-data.js    # 鍐呯疆 Mock 鏁版嵁锛?9 閮ㄧ粡鍏哥數褰憋紙鍙栬嚜 database/dumps/movierecommend.sql 鐪熷疄鏁版嵁锛?鈹?  鈹溾攢鈹€ ui.js           # UI 宸ュ叿搴擄紙鏄熺骇娓叉煋銆佹捣鎶ラ檷绾с€乀oast銆佹í婊戝垎椤靛櫒绛夛級
-鈹?  鈹溾攢鈹€ mock.js         # Mock 鏈嶅姟灞傦紙瀹屾暣浠跨湡 16 涓帴鍙?+ ALS 鎺ㄨ崘浠跨湡锛?鈹?  鈹溾攢鈹€ api.js          # API 瀹㈡埛绔紙鐪熷疄 FastAPI / Mock 鍙屾ā寮忔棤缂濆垏鎹級
-鈹?  鈹斺攢鈹€ app.js          # 涓婚€昏緫锛堣矾鐢便€佽鍥俱€佽疆鎾€佽瘎鍒嗐€佹帹鑽愬叏娴佺▼锛?鈹斺攢鈹€ README.md
+## Run
+
+From the repository root:
+
+```powershell
+python -m http.server 8001 --directory frontend
 ```
 
-## 馃殌 蹇€熷紑濮?
-### 鏂瑰紡涓€锛氱函闈欐€佹紨绀猴紙鏃犻渶鍚庣锛?
-```bash
-cd frontend
-# Windows PowerShell
-python -m http.server 8001
-# 鎴栦娇鐢ㄤ换鎰忛潤鎬佹湇鍔″櫒 / 鐩存帴鍙屽嚮 index.html
+Open `http://127.0.0.1:8001`. Set `API_BASE_URL` and `DATA_MODE` in `js/config.js` to use the FastAPI backend. `auto` probes the backend and falls back to the bundled mock service; `real` requires the backend; `mock` always uses local demo data.
+
+## Backend Integration（已对齐 backend/app/api/api_contract.md）
+
+- **认证**：登录返回并保存 `refresh_token`；access token（900 秒）过期后自动调用 `POST /api/auth/refresh` 续期并重试原请求；退出调用 `POST /api/auth/logout`；修改密码成功后强制重新登录（后端会使旧令牌失效）；支持邮箱验证码找回密码（request/confirm 两步）。
+- **评分**：严格按后端 `RatingSubmit` 校验 —— 1-5 整数。所有评分入口（详情页评价条、打分页、快速连评、卡片快捷评分）都提供 **1~5 星一键档位按钮**（很差/较差/还行/推荐/力荐），也保留星级点选；提交后提示 `recommendation_refresh_queued` 状态。
+- **分类**：分类胶囊与筛选弹层使用真实接口 `GET /api/movies/categories`（不再假设固定 ID）；详情页类型标签使用电影详情中的 `categories` 关联。
+- **评论**：详情页热门影评对接 `GET /api/comments/movies/{id}/comments`、`POST /api/comments`、`POST /api/comments/{id}/like`、`DELETE /api/comments/{id}`、`POST /api/comments/{id}/reports`（含举报原因选择）。
+- **推荐**：生成接口返回 202 + `task_id`，前端在 Spark 三步动效中轮询 `GET /api/recommend/task/{task_id}` 直到 SUCCESS/FAILURE，再读取 `GET /api/recommend/result`；列表项展示 `recommendation_source`（ALS 个性化/热门补位/历史推荐）与 0-1 `prediction_score`（本列表排序分，不是概率或电影评分）；曝光/点击/不感兴趣通过 `POST /api/recommend/event` 上报。
+- **相似电影**：详情页“喜欢这部电影的人也喜欢”对接 `GET /api/recommend/similar/{movieid}`。
+- **管理员**：管理后台页（页脚「🛠 管理后台」入口）对接 `POST /api/admin/login`、`GET /api/admin/me`、`POST /api/admin/logout`、`POST /api/admin/register`（`X-Admin-Bootstrap-Token` 首次初始化），电影管理写接口 `POST/PUT/DELETE /api/movies` 与分类接口。
+- **反馈**：搜索无结果时可向管理员反馈缺失影片 —— `POST /api/feedback`（用户）、`GET /api/feedback/me`（用户）、`GET /api/feedback/admin/list`（管理员）、`PUT /api/feedback/admin/{id}`（管理员处理）。数据库表 `moviefeedback` 由 `backend/migrations/0006_moviefeedback.sql` 创建。
+
+## Pages
+
+- 首页精选 / 全部影片（排序+分页）/ 搜索（中文名自动翻译英文片名）
+- 个性打分（1-5 星一键档位）、猜你喜欢（任务轮询 + 结果缓存）
+- 电影详情（评分/收藏/评论/快速连评/相似影片）
+- 热门影评：**电影下拉切换**，可查看任意电影评论区（分页、点赞/删除/举报），一键跳转详情页
+- 我的评分 / 我的收藏 / **我的评论**（分页查看、删除自己的评论）
+
+## Admin Setup
+
+1. 后端 `.env` 配置 `ADMIN_BOOTSTRAP_TOKEN`。
+2. 前端页脚点「管理后台」→ 首次使用表单粘贴 Bootstrap Token 并创建管理员账号。
+3. 用该账号登录后台，即可上传电影（含分类多选）并处理用户反馈。
+
+## UI Notes
+
+- 详情页顺序：核心信息 → 我的评分与推荐定制 → **剧情简介 → 热门影评** → 快速连评 → 相似影片。
+- 登录卡片左侧仅保留「专属私人影院」标题与算法徽章。
+
+## Recommendation Display
+
+The recommendation page displays up to 20 results, ordered by `position`. Each result includes its movie details, source (`als_rerank`, `popular_fallback`, or `legacy`) and, for current batches, a 0-1 list ranking score. The score is not a movie rating, probability, or cross-list quality measure.
+
+The backend trains ALS offline and publishes candidate JSONL. Celery reads those candidates to refresh a user's result after rating submission, combines their offline order with current rating genre preferences and a popularity list, and writes the result to MySQL and Redis. This refresh does not train ALS in the request path. See [recommendation-worker.md](../docs/recommendation-worker.md) and [api_contract.md](../backend/app/api/api_contract.md) for the current contracts.
+
+## Verification
+
+Run the frontend mock smoke test from the repository root:
+
+```powershell
+node frontend/tests/smoke_test.js
 ```
 
-娴忚鍣ㄦ墦寮€ `http://127.0.0.1:8001`銆傞〉闈細鑷姩妫€娴嬪悗绔笉鍙揪骞惰繘鍏?*婕旂ず妯″紡**锛岀櫥褰曠敤鍐呯疆璐﹀彿锛?
-- 璐﹀彿 `hadoop` / 瀵嗙爜 `Movie1234`
-- 璐﹀彿 `film_fan` / 瀵嗙爜 `Movie1234`
-
-锛堟紨绀烘ā寮忎笅娉ㄥ唽鐨勮处鍙蜂繚瀛樺湪娴忚鍣?localStorage锛岃瘎鍒?鏀惰棌/鎺ㄨ崘缁撴灉鍧囨湰鍦版寔涔呭寲銆傦級
-
-### 鏂瑰紡浜岋細瀵规帴鐪熷疄 FastAPI 鍚庣
-
-1. 纭鍚庣宸叉寜 `api_contract.md` 鍚姩锛堜緥濡?`http://127.0.0.1:8000`锛夛紝骞跺厑璁歌法鍩燂紙`CORS_ORIGINS` 鍔犲叆鏈墠绔湴鍧€锛屾垨鍓嶇涓庡悗绔悓婧愰儴缃诧級銆?2. 鎵撳紑 `js/config.js`锛岀‘璁?`API_BASE_URL` 涓哄悗绔湴鍧€銆俙DATA_MODE: 'auto'` 浼氳嚜鍔ㄦ帰娴嬶細鍚庣鍙揪璧扮湡瀹炴帴鍙ｏ紝涓嶅彲杈捐嚜鍔ㄥ垏 Mock锛涗篃鍙己鍒?`'real'` / `'mock'`銆?3. 鍒锋柊椤甸潰锛屼晶杈规爮搴曢儴寮曟搸寰界珷鏄剧ず銆屽湪绾挎ā寮?路 宸茶繛鎺?API銆嶅嵆瀵规帴鎴愬姛銆?
-## 鈿欙笍 閰嶇疆璇存槑锛坖s/config.js锛?
-| 閰嶇疆椤?| 璇存槑 |
-|---|---|
-| `API_BASE_URL` | FastAPI Base URL锛岄儴缃叉椂鏀规垚瀹為檯鍦板潃 |
-| `DATA_MODE` | `auto`锛堥粯璁わ紝鑷姩鎺㈡祴锛? `real`锛堝己鍒剁湡瀹炴帴鍙ｏ級/ `mock`锛堝己鍒舵紨绀猴級 |
-| `GENRES` | 鏍囧噯 MovieLens 18 澶у垎绫绘暟缁勩€?*鐪熷疄妯″紡涓嬫暟缁勯『搴忓嵆 `category_id`**锛圓ction=1 鈥?Western=18锛夈€傝嫢鏁版嵁搴?`category` 琛ㄧ殑 ID 椤哄簭涓嶅悓锛岃皟鏁存暟缁勯『搴忓嵆鍙紱褰撳墠鍚庣娌℃湁鍒嗙被鏋氫妇鎺ュ彛锛屾鏄犲皠涓哄墠鍚庣绾﹀畾 |
-| `HERO_INTERVAL` | 宸ㄥ箷鑷姩杞挱闂撮殧锛堥粯璁?5s锛?|
-
-## 馃攲 鎺ュ彛瀵归綈璇存槑
-
-鍓嶇涓ユ牸鎸?`api_contract.md` 16 涓柟娉?璺緞缁勫悎瀹炵幇锛?
-`GET /` 路 `POST /api/auth/register` 路 `POST /api/auth/login` 路 `GET /api/auth/me` 路 `PUT /api/auth/me` 路 `PUT /api/auth/me/password` 路 `GET /api/movies/random` 路 `GET /api/movies` 路 `GET /api/movies/{movieid}` 路 `POST /api/ratings/submit` 路 `GET /api/ratings/me` 路 `GET /api/favorites/me` 路 `POST /api/favorites/toggle` 路 `POST /api/recommend/generate` 路 `GET /api/recommend/result` 路 `POST /api/recommend/event`
-
-瑕佺偣锛?
-- 璁よ瘉浣跨敤 `Authorization: Bearer <JWT>`锛孴oken 涓庣敤鎴蜂俊鎭繚瀛樺湪 localStorage锛?01 鑷姩鐧诲嚭骞跺脊鐧诲綍妗嗐€?- **璇勫垎閲囩敤鎺ュ彛濂戠害鐨?1鈥?0 鍒嗗埗**锛涚晫闈笂鐨勮眴鐡ｅ紡 5 鏄熺粍浠舵寜 1 鏄?= 2 鍒嗘槧灏勶紙2/4/6/8/10 鍒?鈫?寰堝樊/杈冨樊/杩樿/鎺ㄨ崘/鍔涜崘锛夛紝涓庢暟鎹簱 `personalratings.rating`锛圕HECK 1鈥?0锛変弗鏍间竴鑷淬€?- `POST /api/recommend/generate` 褰撳墠鍥哄畾杩斿洖 503锛圕elery/Spark 鏈厤缃級锛氬墠绔細姝ｅ父灞曠ず鎻愮ず骞朵繚鐣欏凡鏈夋帹鑽愶紱鍚庣閰嶇疆濂藉悗鏃犻渶鏀瑰墠绔嵆鍙嚜鍔ㄨ蛋閫氥€岀敓鎴?鈫?璇诲彇缁撴灉 鈫?鏇濆厜/鐐瑰嚮/涓嶆劅鍏磋叮浜嬩欢銆嶉棴鐜€?- 璇勮/褰辫瘎鎺ュ彛灏氭湭鎻愪緵锛堝绾?搂9锛夛細璇︽儏椤典笌棣栭〉褰辫瘎灞曠ず鍐呯疆鐨勭紪杈戦儴绮鹃€夊唴瀹癸紝鍐欑煭璇勪负鏈湴婕旂ず鍔熻兘銆?
-## 馃И 鍐呯疆 Mock 璇存槑
-
-`js/mock-data.js` 涓?69 閮ㄧ數褰憋紙娴锋姤鍥俱€佽瘎鍒嗐€佸婕斻€佷富婕斻€佺畝浠嬨€佺被鍨嬶級鍏ㄩ儴瑙ｆ瀽鑷粨搴?`database/dumps/movierecommend.sql` 鐨勭湡瀹?`movieinfo` 璁板綍锛堝鑲栫敵鍏嬬殑鏁戣祹銆侀湼鐜嬪埆濮€佺洍姊︾┖闂淬€佹槦闄呯┛瓒娿€佸ぇ鍦ｅ綊鏉ャ€侀瓟鎴掋€佸崈涓庡崈瀵汇€佹暀鐖剁瓑锛夛紝璇勫垎宸叉寜 10 鍒嗗埗鎹㈢畻锛屾紨绀烘ā寮忎笅鐨勩€岀寽浣犲枩娆€嶆寜 绫诲瀷浜插拰搴?+ 璇勫垎 鐨?ALS 椋庢牸鎵撳垎鐢熸垚纭畾鎬?Top 10銆?
-鏍稿績閫昏緫闄勫甫鍐掔儫娴嬭瘯锛?4 椤规柇瑷€锛岃鐩栨煡璇?鎺掑簭/绛涢€?娉ㄥ唽鐧诲綍/璇勫垎/鏀惰棌/鎺ㄨ崘/褰辫瘎锛夛細
-
-```bash
-node tests/smoke_test.js
-```
-
-## 馃敆 閮ㄧ讲鍒?GitHub 浠撳簱
-
-```bash
-# 鍦ㄤ粨搴撴牴鐩綍锛堟垨浠绘剰鍚堥€備綅缃級
-git add frontend/          # 鏈墠绔洰褰?git commit -m "feat: 鐢靛奖鎺ㄨ崘绯荤粺鍓嶇椤甸潰锛堝鎺?FastAPI 鎺ュ彛濂戠害锛?
-git push origin ttteating
-```
-
-绾潤鎬佹枃浠舵棤闇€鏋勫缓锛涜嫢闇€涓庡悗绔悓婧愶紝鎶?`frontend/` 鍐呭浣滀负闈欐€佺洰褰曟寕杞藉埌 FastAPI锛堝 `app.mount("/", StaticFiles(directory="frontend", html=True))`锛夛紝骞舵妸 `API_BASE_URL` 缃┖瀛楃涓蹭互浣跨敤鍚屾簮鎺ュ彛銆?
-## 馃洜 鎶€鏈爤
-
-HTML5 路 鐜颁唬 CSS3锛圕SS 鍙橀噺銆丼croll Snap銆乥ackdrop-filter銆乤spect-ratio锛壜?鍘熺敓 ES6 JavaScript锛堥浂渚濊禆銆佹棤鏋勫缓銆佹棤绗笁鏂瑰簱锛?
-## 馃摑 璁捐瑙勮寖钀藉疄
-
-- 鏇滅煶榛?`#0F1014` / 鐐伆 `#181920` 涓昏儗鏅?+ 娴佸厜閲?`#F5C518` / 鐞ョ弨姗?`#FF5C38` 寮鸿皟鑹?- 娴锋姤瀹瑰櫒涓ユ牸 2:3锛宍object-fit: cover` + `border-radius: 8px` + 鎮仠 `scale(1.04)` 涓庢殫瑙掗伄缃?- 瀛椾綋鏍?`-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif`
-- 宸︿晶 200px 鍥哄畾瀵艰埅锛堥€変腑椤规绾㈡寚绀烘潯锛? 椤堕儴 68px 姣涚幓鐠冮《鏍忥紙婊氬姩鏃?`rgba(15,16,20,0.88) + blur(12px)`锛?- 鏃犺摑绱笎鍙樸€佹棤闇撹櫣鎻忚竟銆佹棤榛樿涓嬫媺妗?琛ㄦ牸鈥斺€斿叏閮ㄤ负鑷粯缁勪欢
-
+The smoke test covers mock authentication (including refresh/forgot-password), 1-5 ratings, favorites, comments (post/like/report/delete), categories, recommendation task/result shape and 0-1 scores, feedback, my comments, admin bootstrap/login/movie-create and feedback handling, and movie APIs. It does not connect to MySQL, Redis, Celery, or Spark.

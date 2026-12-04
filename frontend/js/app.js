@@ -13,9 +13,11 @@
   const App = {
     state: {
       view: null,
-      homeCat: null,        // 首页分类筛选 {key, id, cn}
-      filterCat: null,      // 头部筛选器
+      homeCat: null,        // 首页分类筛选 {id, name}
+      filterCat: null,      // 头部筛选器 {id, name}
+      categories: [],       // 分类列表 [{categoryid, name}]（真实接口或演示 18 类）
       search: { q: '', page: 1, sort: 'rating', order: 'desc' },
+      topPage: 1,           // 全部影片分页
       heroTimer: null,
       cleanup: []           // 视图清理函数
     },
@@ -25,24 +27,73 @@
       await Net.probe();
       this.updateEngineBadge();
       this.bindGlobalEvents();
+      await this.loadCategories();
       await this.restoreSession();
       this.renderTopbar();
       window.addEventListener('hashchange', () => this.route());
+      /* 演示模式：明确提示当前只有内置演示数据，避免误以为连的是真实后端 */
+      if (Net.mode === 'mock' && !sessionStorage.getItem('mock_notified')) {
+        sessionStorage.setItem('mock_notified', '1');
+        setTimeout(() => {
+          UI.toast('演示模式：后端未连接，当前为内置演示数据。启动后端后刷新页面即可自动切换在线模式。', 'warn');
+        }, 800);
+      }
       this.route();
     },
 
+    /* 中文片名 → 英文片名（数据库片名为英文，搜索时自动翻译） */
+    zhToEn(q) {
+      if (!q || !/[\u4e00-\u9fa5]/.test(q)) return null;
+      const dict = {};
+      (window.MOCK_MOVIES || []).forEach(m => {
+        if (m.name_zh && m.moviename) dict[m.name_zh] = m.moviename;
+      });
+      Object.assign(dict, window.ZH2EN_EXTRA || {});
+      const qq = q.trim();
+      if (dict[qq]) return dict[qq];
+      /* 模糊匹配：取能包含查询词的最长中文名 */
+      let best = null;
+      Object.keys(dict).forEach(zh => {
+        if (zh.indexOf(qq) >= 0 || qq.indexOf(zh) >= 0) {
+          if (!best || zh.length > best.length) best = zh;
+        }
+      });
+      return best ? dict[best] : null;
+    },
+
+    /* 加载分类列表：真实接口 GET /api/movies/categories，失败时用真实库 22 类兜底 */
+    async loadCategories() {
+      try {
+        const res = await Api.categories();
+        const data = (res && res.data) || [];
+        if (data.length) {
+          this.state.categories = data.map(c => ({ categoryid: Number(c.categoryid), name: c.name }));
+          return;
+        }
+      } catch (e) { /* 兜底 */ }
+      const real = window.REAL_CATEGORIES || [];
+      this.state.categories = (real.length ? real : CFG.GENRES.map((g, i) => ({ categoryid: i + 1, name: g.key })))
+        .map(c => ({ categoryid: Number(c.categoryid), name: c.name }));
+    },
+
     updateEngineBadge() {
+      /* 侧边栏底部状态块已按组长要求删除,仅更新页脚模式标识 */
       const el = document.getElementById('apiStatus');
       const modeEl = document.getElementById('footerMode');
       const apiEl = document.getElementById('footerApi');
       if (Net.mode === 'real') {
-        el.textContent = '在线模式 · 已连接 API';
+        if (el) el.textContent = '在线模式 · 已连接 API';
         if (modeEl) { modeEl.textContent = '在线模式'; modeEl.className = 'mode-chip online'; }
         if (apiEl) apiEl.textContent = CFG.API_BASE_URL;
-        Api.health().then(r => { el.textContent = r && r.message ? r.message : '后端服务正常'; })
-          .catch(() => { el.textContent = 'API 已连接（健康检查失败）'; });
+        if (el) {
+          Api.health().then(r => {
+            const msg = (r && r.data && r.data.message) || (r && r.message) || '后端服务正常';
+            el.textContent = msg;
+          })
+            .catch(() => { el.textContent = 'API 已连接（健康检查失败）'; });
+        }
       } else {
-        el.textContent = '演示模式 · 内置 Mock 数据';
+        if (el) el.textContent = '演示模式 · 内置 Mock 数据';
         if (modeEl) { modeEl.textContent = '演示模式（未连接后端）'; modeEl.className = 'mode-chip demo'; }
         if (apiEl) apiEl.textContent = '接口切换：见 js/config.js → DATA_MODE';
       }
@@ -55,9 +106,7 @@
         Net.setCurrentUser(res.data);
         Net.setCurrentUserId(res.data.userid);
       } catch (e) {
-        Net.setToken(null);
-        Net.setCurrentUser(null);
-        Net.setCurrentUserId(0);
+        Net.clearSession();
       }
     },
 
@@ -156,8 +205,8 @@
         this.state.search.q = params.get('q') || '';
         if (params.get('cat')) {
           const id = Number(params.get('cat'));
-          const g = CFG.GENRES[id - 1];
-          this.state.filterCat = g ? { key: g.key, id, cn: g.cn } : null;
+          const cat = (this.state.categories || []).find(c => Number(c.categoryid) === id);
+          this.state.filterCat = cat ? { id, name: cat.name, cn: cat.name } : { id, name: '分类 ' + id, cn: '分类 ' + id };
         }
         this.state.search.page = 1;
         render('search', () => this.loadSearch());
@@ -169,6 +218,8 @@
       else if (segs[0] === 'reviews') render('reviews', () => this.loadReviews());
       else if (segs[0] === 'myratings') render('myratings', () => this.loadMyRatings(), true);
       else if (segs[0] === 'myfavorites') render('myfavorites', () => this.loadMyFavorites(), true);
+      else if (segs[0] === 'mycomments') render('mycomments', () => this.loadMyComments(), true);
+      else if (segs[0] === 'admin') render('admin', () => this.loadAdmin());
       else render('home', () => this.loadHome());
 
       // 关闭浮动层
@@ -176,7 +227,7 @@
     },
 
     setActiveNav(path) {
-      const map = { '': 'home', search: null, movie: null, rate: 'rate', recommend: 'recommend', top: 'top', reviews: 'reviews', myratings: 'myratings', myfavorites: 'myfavorites' };
+      const map = { '': 'home', search: null, movie: null, rate: 'rate', recommend: 'recommend', top: 'top', reviews: 'reviews', myratings: 'myratings', myfavorites: 'myfavorites', mycomments: 'mycomments', admin: null };
       const key = map[path.split('/')[0]];
       document.querySelectorAll('.nav-item').forEach(a => a.classList.toggle('active', a.dataset.route === key));
     },
@@ -246,10 +297,10 @@
       });
     },
 
-    logout() {
-      Net.setToken(null);
-      Net.setCurrentUser(null);
-      Net.setCurrentUserId(0);
+    async logout() {
+      /* 通知后端退出（使已签发令牌失效），失败也照常清除本地会话 */
+      try { await Api.logout(); } catch (e) { /* 网络或令牌问题不阻塞退出 */ }
+      Net.clearSession();
       UI.toast('已安全退出登录');
       this.renderTopbar();
       const v = this.state.view;
@@ -258,17 +309,22 @@
     },
 
     /* ================= 筛选弹层 ================= */
+    catLabel(cat) {
+      const cn = (window.MOCK_GENRE_CN || {})[cat.name];
+      return cn || cat.name;
+    },
     renderFilterPop() {
       const grid = document.getElementById('filterPopGrid');
       let html = `<button type="button" class="filter-chip ${!this.state.filterCat ? 'active' : ''}" data-id="0">全部</button>`;
-      CFG.GENRES.forEach((g, i) => {
-        const active = this.state.filterCat && this.state.filterCat.id === i + 1;
-        html += `<button type="button" class="filter-chip ${active ? 'active' : ''}" data-id="${i + 1}">${UI.esc(g.cn)}</button>`;
+      (this.state.categories || []).forEach(c => {
+        const active = this.state.filterCat && this.state.filterCat.id === Number(c.categoryid);
+        html += `<button type="button" class="filter-chip ${active ? 'active' : ''}" data-id="${c.categoryid}" title="${UI.esc(c.name)}">${UI.esc(this.catLabel(c))}</button>`;
       });
       grid.innerHTML = html;
       grid.querySelectorAll('.filter-chip').forEach(b => b.addEventListener('click', () => {
         const id = Number(b.dataset.id);
-        this.state.filterCat = id > 0 ? { key: CFG.GENRES[id - 1].key, id, cn: CFG.GENRES[id - 1].cn } : null;
+        const cat = id > 0 ? (this.state.categories || []).find(c => Number(c.categoryid) === id) : null;
+        this.state.filterCat = cat ? { id: Number(cat.categoryid), name: cat.name } : null;
         this.renderFilterPop();
       }));
     },
@@ -423,14 +479,15 @@
     renderCatPills() {
       const mount = document.getElementById('pillsMount');
       let html = `<button type="button" class="cat-pill ${!this.state.homeCat ? 'active' : ''}" data-id="0"><span>全部</span><em>All</em></button>`;
-      CFG.GENRES.forEach((g, i) => {
-        const active = this.state.homeCat && this.state.homeCat.id === i + 1;
-        html += `<button type="button" class="cat-pill ${active ? 'active' : ''}" data-id="${i + 1}"><span>${UI.esc(g.cn)}</span><em>${UI.esc(g.en)}</em></button>`;
+      (this.state.categories || []).forEach(c => {
+        const active = this.state.homeCat && this.state.homeCat.id === Number(c.categoryid);
+        html += `<button type="button" class="cat-pill ${active ? 'active' : ''}" data-id="${c.categoryid}"><span>${UI.esc(this.catLabel(c))}</span><em>${UI.esc(c.name)}</em></button>`;
       });
       mount.innerHTML = html;
       mount.querySelectorAll('.cat-pill').forEach(b => b.addEventListener('click', () => {
         const id = Number(b.dataset.id);
-        this.state.homeCat = id > 0 ? { key: CFG.GENRES[id - 1].key, id, cn: CFG.GENRES[id - 1].cn } : null;
+        const cat = id > 0 ? (this.state.categories || []).find(c => Number(c.categoryid) === id) : null;
+        this.state.homeCat = cat ? { id: Number(cat.categoryid), name: cat.name } : null;
         this.renderCatPills();
         this.loadRailMain();
       }));
@@ -444,8 +501,8 @@
       const year = UI.fmtYear(m.releasetime);
       const rating = Number(m.averating);
       const isNew = year && Number(year) >= new Date().getFullYear() - 1;
-      const isHot = (m.numrating || 0) >= 20000;
-      const isTop = !isNaN(rating) && rating >= 8.6;
+      const isHot = (m.numrating || 0) >= 300;
+      const isTop = !isNaN(rating) && rating >= 4.4;
       const badge = isTop ? '<span class="poster-badge gold">高分</span>'
         : isNew ? '<span class="poster-badge green">新片</span>'
         : isHot ? '<span class="poster-badge hot">热播</span>' : '';
@@ -525,7 +582,7 @@
     async loadRailMain() {
       const mount = document.getElementById('railMainMount');
       const cat = this.state.homeCat;
-      mount.innerHTML = this.railHtml(cat ? cat.cn + ' · 精选影片' : '电影推荐', '', 'railMain');
+      mount.innerHTML = this.railHtml(cat ? this.catLabel(cat) + ' · 精选影片' : '电影推荐', '', 'railMain');
       const track = document.getElementById('railMain');
       track.innerHTML = UI.skeletonCards(CFG.RAIL_PER_PAGE);
       try {
@@ -631,6 +688,14 @@
 
     bindReviewActions(scope) {
       scope.querySelectorAll('.review-card').forEach(c => {
+        /* 点击整张影评卡片 → 跳转对应电影详情页 */
+        if (c.dataset.movie) {
+          c.classList.add('clickable');
+          c.addEventListener('click', e => {
+            if (e.target.closest('[data-act]')) return;
+            location.hash = '#/movie/' + c.dataset.movie;
+          });
+        }
         c.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click', e => {
           e.stopPropagation();
           const act = b.dataset.act;
@@ -665,10 +730,17 @@
       const view = document.getElementById('view');
       const q = this.state.search.q || '';
       const cat = this.state.filterCat;
+      /* 数据库片名为英文：中文查询自动翻译成英文片名再请求后端 */
+      const zhMapped = this.zhToEn(q);
+      const apiQ = zhMapped || q;
+      const mappedNote = zhMapped
+        ? `<div class="search-mapped-note">🔤 已按中文名自动匹配英文片名：<b>${UI.esc(zhMapped)}</b></div>`
+        : '';
       view.innerHTML = `
         <section class="page">
           <div class="page-head">
-            <h1 class="page-title">搜索<span class="page-title-sub">${q ? '“' + UI.esc(q) + '”' : '全部影片'}${cat ? ' · ' + UI.esc(cat.cn) : ''}</span></h1>
+            <h1 class="page-title">搜索<span class="page-title-sub">${q ? '“' + UI.esc(q) + '”' : '全部影片'}${cat ? ' · ' + UI.esc(this.catLabel(cat)) : ''}</span></h1>
+            ${mappedNote}
             <div class="sort-tabs" id="sortTabs">
               <button type="button" class="sort-tab ${this.state.search.sort === 'rating' ? 'active' : ''}" data-sort="rating">评分最高</button>
               <button type="button" class="sort-tab ${this.state.search.sort === 'popularity' ? 'active' : ''}" data-sort="popularity">热度最高</button>
@@ -688,14 +760,37 @@
       const grid = document.getElementById('searchGrid');
       try {
         const res = await Api.movies({
-          q: q || null, category_id: cat ? cat.id : null,
+          q: apiQ || null, category_id: cat ? cat.id : null,
           sort_by: this.state.search.sort, order: 'desc',
           page: this.state.search.page, page_size: 24
         });
         const items = res.data.items || [];
         const total = res.data.total || 0;
-        grid.innerHTML = items.length ? items.map(m => this.movieCard(m, {})).join('')
-          : `<div class="state-box"><div class="state-ico">🔍</div><div class="state-title">没有找到相关影片</div><div class="state-sub">试试更换关键词或分类筛选</div></div>`;
+        if (items.length) {
+          grid.innerHTML = items.map(m => this.movieCard(m, {})).join('');
+        } else {
+          const isZh = /[\u4e00-\u9fa5]/.test(q);
+          const hint = isZh
+            ? '数据库片名均为英文（如 Shawshank、Avatar、Godfather）。已尝试中文名自动翻译，若仍未找到，请直接输入英文片名，或检查后端是否已启动。'
+            : '试试更换关键词，或检查后端是否已启动。';
+          grid.innerHTML = `
+            <div class="state-box">
+              <div class="state-ico">🔍</div>
+              <div class="state-title">没有找到相关影片</div>
+              <div class="state-sub">${UI.esc(hint)}</div>
+              ${q ? `<button type="button" class="btn-primary" id="feedbackFromSearch">📮 向管理员反馈这部缺失的影片</button>` : ''}
+            </div>`;
+          const fbBtn = document.getElementById('feedbackFromSearch');
+          if (fbBtn) fbBtn.addEventListener('click', () => {
+            if (!this.requireAuth()) return;
+            const form = document.getElementById('fbMoviename');
+            this.openFeedbackForm();
+            setTimeout(() => {
+              const el = document.getElementById('fbMoviename');
+              if (el) el.value = q;
+            }, 50);
+          });
+        }
         this.bindCardActions(grid);
         this.renderPager('searchPager', total, 24, this.state.search.page, page => {
           this.state.search.page = page;
@@ -748,18 +843,27 @@
       const en = (movie.name_zh && movie.moviename && movie.moviename !== movie.name_zh) ? movie.moviename : '';
       const year = UI.fmtYear(movie.releasetime);
       const genres = UI.parseGenres(movie.typelist);
+      /* 真实接口返回 categories: [{categoryid, name}]；老数据回退 typelist（按真实分类表映射） */
+      const GENRE_TO_REAL = window.GENRE_TO_REAL || {};
+      const REAL_CATEGORIES = window.REAL_CATEGORIES || [];
+      const movieCategories = (movie.categories && movie.categories.length)
+        ? movie.categories
+        : genres.map(g => GENRE_TO_REAL[g] || null)
+          .filter(Boolean)
+          .map(name => {
+            const c = REAL_CATEGORIES.find(x => x.name === name);
+            return c ? { categoryid: c.categoryid, name } : null;
+          }).filter(Boolean);
       const rating = Number(movie.averating);
       const myRatings = await this.getMyRatingsMap();
       const myScore = myRatings[Number(movie.movieid)] || 0;
-      const dist = window.MockSvc.ratingDistribution(movie);
-      const better = Math.min(97, Math.round(45 + (isNaN(rating) ? 7 : rating) * 5));
+      const better = Math.min(97, Math.round(45 + (isNaN(rating) ? 3.5 : rating) * 10));
 
       view.innerHTML = `
         <section class="page detail-page">
           <div class="detail-top">
             <div class="honor-badges">
               <span class="honor-badge gold">✦ 入选高分电影榜单</span>
-              <span class="honor-badge">Spark ALS 协同过滤候选影片</span>
             </div>
             <div class="detail-title-row">
               <h1 class="detail-title">${UI.esc(zh)}${en ? ' <span class="detail-title-en">' + UI.esc(en) + '</span>' : ''}${year ? ' <span class="detail-year">(' + year + ')</span>' : ''}</h1>
@@ -781,12 +885,7 @@
               <dl class="meta-list">
                 <div class="meta-row"><dt>导演</dt><dd>${UI.esc(movie.director || '未知')}</dd></div>
                 <div class="meta-row"><dt>主演</dt><dd>${UI.esc(movie.leadactors || '未知')}</dd></div>
-                <div class="meta-row"><dt>类型</dt><dd>${genres.length ? genres.map(g => {
-                  const gi = CFG.GENRES.findIndex(x => x.key === g);
-                  return gi >= 0
-                    ? `<a class="genre-link" href="#/search?cat=${gi + 1}">${UI.esc(UI.genreCn(g))}</a>`
-                    : `<a class="genre-link" href="#/search?q=${encodeURIComponent(g)}">${UI.esc(UI.genreCn(g))}</a>`;
-                }).join(' ') : '未知'}</dd></div>
+                <div class="meta-row"><dt>类型</dt><dd>${movieCategories.length ? movieCategories.map(c => `<a class="genre-link" href="#/search?cat=${c.categoryid}">${UI.esc(this.catLabel(c))}</a>`).join(' ') : '未知'}</dd></div>
                 <div class="meta-row"><dt>上映日期</dt><dd>${UI.esc(UI.fmtDate(movie.releasetime) || '未知')}</dd></div>
                 <div class="meta-row"><dt>电影编号</dt><dd>ID: ${UI.esc(movie.movieid)}</dd></div>
               </dl>
@@ -801,14 +900,6 @@
                     <div class="rb-stars">${UI.starsHtml(rating, { size: 22 })}</div>
                     <div class="rb-count">${UI.fmtNum(movie.numrating)} 人评价</div>
                   </div>
-                </div>
-                <div class="rb-dist">
-                  ${dist.map(d => `
-                    <div class="dist-row">
-                      <span class="dist-label">${d.star}星</span>
-                      <span class="dist-bar"><i style="width:${d.pct}%"></i></span>
-                      <span class="dist-pct">${d.pct.toFixed(1)}%</span>
-                    </div>`).join('')}
                 </div>
                 <div class="rb-compare">好于 <b>${better}%</b> 同类型片</div>
               </div>
@@ -831,8 +922,23 @@
             <div class="rate-bar-right">
               <button type="button" class="btn-primary" id="submitScoreBtn">提交评分</button>
             </div>
+            <div class="score-chips" id="scoreChips"></div>
           </div>
           <div id="rateResult" class="rate-result" hidden></div>
+
+          <section class="detail-section">
+            <h2 class="section-title">《${UI.esc(zh)}》的剧情简介 · · · · · ·</h2>
+            <div class="plot-text">${UI.esc(movie.description || '暂无简介')}</div>
+          </section>
+
+          <section class="detail-section">
+            <h2 class="section-title">热门影评</h2>
+            <div class="comment-box">
+              <input type="text" id="commentInput" placeholder="写短评…（发布后对所有人可见，1-500 字）" maxlength="500">
+              <button type="button" class="btn-primary sm" id="commentSend">写短评</button>
+            </div>
+            <div id="detailReviews"></div>
+          </section>
 
           <div class="quick-strip-wrap">
             <div class="rail-head">
@@ -841,11 +947,6 @@
             </div>
             <div class="rail-track quick-track" id="quickTrack"></div>
           </div>
-
-          <section class="detail-section">
-            <h2 class="section-title">《${UI.esc(zh)}》的剧情简介 · · · · · ·</h2>
-            <div class="plot-text">${UI.esc(movie.description || '暂无简介')}</div>
-          </section>
 
           <section class="detail-section">
             <div class="rail-head">
@@ -857,15 +958,6 @@
               </div>
             </div>
             <div class="rail-track" id="simRail"></div>
-          </section>
-
-          <section class="detail-section">
-            <h2 class="section-title">热门影评</h2>
-            <div class="comment-box">
-              <input type="text" id="commentInput" placeholder="写短评…（演示功能，仅保存在本地）" maxlength="500">
-              <button type="button" class="btn-primary sm" id="commentSend">写短评</button>
-            </div>
-            <div id="detailReviews"></div>
           </section>
         </section>`;
 
@@ -922,21 +1014,42 @@
       }));
 
       /* 详情页内嵌星级打分 */
-      let myScoreSel = myScore;
-      const starWidget = this.buildStarsInput(myScore, value => {
+      let myScoreSel = (myScore >= 1 && myScore <= 5) ? myScore : null;
+      const starWidget = this.buildStarsInput(myScoreSel, value => {
         myScoreSel = value;
-        document.getElementById('rateWord').textContent = value ? value + '分 · ' + this.scoreWord(value) : '';
+        document.getElementById('rateWord').textContent = value === null ? '' : value + '分 · ' + this.scoreWord(value);
+        this.paintScoreChips(value);
       }, true);
       document.getElementById('detailStars').appendChild(starWidget);
-      document.getElementById('rateWord').textContent = myScoreSel ? myScoreSel + '分 · ' + this.scoreWord(myScoreSel) : '';
+      document.getElementById('rateWord').textContent = myScoreSel === null ? '' : myScoreSel + '分 · ' + this.scoreWord(myScoreSel);
+
+      /* 一键档位：1~5 星全部可选（后端评分制为 1-5 分） */
+      const chipsMount = document.getElementById('scoreChips');
+      chipsMount.innerHTML = [1, 2, 3, 4, 5].map(v => {
+        const word = this.scoreWord(v);
+        return `<button type="button" class="score-chip" data-v="${v}" title="${v} 分 · ${word}">${'★'.repeat(v)}<i>${v}分 ${word}</i></button>`;
+      }).join('');
+      this.paintScoreChips = (v) => {
+        chipsMount.querySelectorAll('.score-chip').forEach(c => {
+          c.classList.toggle('active', Number(c.dataset.v) === v);
+        });
+      };
+      chipsMount.querySelectorAll('.score-chip').forEach(c => c.addEventListener('click', () => {
+        const v = Number(c.dataset.v);
+        myScoreSel = myScoreSel === v ? null : v;
+        starWidget.setValue(myScoreSel);
+        document.getElementById('rateWord').textContent = myScoreSel === null ? '' : myScoreSel + '分 · ' + this.scoreWord(myScoreSel);
+        this.paintScoreChips(myScoreSel);
+      }));
+      this.paintScoreChips(myScoreSel);
 
       document.getElementById('submitScoreBtn').addEventListener('click', async () => {
         if (!this.requireAuth()) return;
-        if (!myScoreSel) { UI.toast('请先点亮星星选择评分', 'warn'); return; }
+        if (myScoreSel === null) { UI.toast('请先选择评分', 'warn'); return; }
         const btn = document.getElementById('submitScoreBtn');
         btn.disabled = true;
         try {
-          await Api.submitRatings([Number(movie.movieid)], [myScoreSel]);
+          const ratingResult = await Api.submitRatings([Number(movie.movieid)], [myScoreSel]);
           const user = Net.currentUser();
           const box = document.getElementById('rateResult');
           box.hidden = false;
@@ -952,7 +1065,9 @@
           document.getElementById('goRecommendBtn').addEventListener('click', () => {
             location.hash = '#/recommend';
           });
-          UI.toast('评分提交成功 🎉', 'ok');
+          const refreshMessage = Net.mode !== 'real' ? ''
+            : ratingResult.recommendation_refresh_queued ? '，个性化推荐正在后台刷新' : '，推荐刷新任务未提交';
+          UI.toast('评分已保存' + refreshMessage, 'ok');
         } catch (e) {
           UI.toast(e.detail || '评分提交失败', 'warn');
         }
@@ -965,70 +1080,182 @@
       /* 相似影片 */
       await this.loadSimilarRail(Number(movie.movieid));
 
-      /* 影评 */
-      const reviewsBox = document.getElementById('detailReviews');
-      try {
-        const reviews = await Api.reviews(Number(movie.movieid));
-        reviewsBox.innerHTML = reviews.length
-          ? reviews.map(r => this.reviewCard(r, true)).join('')
-          : '<div class="rail-empty">暂无影评</div>';
-        this.bindReviewActions(reviewsBox);
-      } catch (e) {
-        reviewsBox.innerHTML = `<div class="rail-empty">${UI.esc(e.detail || '加载失败')}</div>`;
-      }
+      /* 影评（对接真实评论接口 /api/comments/movies/{id}/comments） */
+      await this.loadDetailComments(Number(movie.movieid));
+    },
 
-      /* 写短评（演示，本地保存） */
-      document.getElementById('commentSend').addEventListener('click', () => {
+    /* ================= 电影评论（真实接口 + 演示仿真） ================= */
+    commentItemHtml(c, currentUserId) {
+      const isMine = currentUserId > 0 && Number(c.userid) === currentUserId;
+      const avatar = c.avatar
+        ? `<img class="ci-avatar-img" src="${UI.esc(c.avatar)}" onerror="UI.posterOnError(this,'${UI.esc(c.username)}')">`
+        : `<span class="ci-avatar-letter">${UI.esc((c.username || '?').slice(0, 1).toUpperCase())}</span>`;
+      return `
+        <article class="comment-item" data-id="${c.commentid}">
+          <div class="ci-avatar">${avatar}</div>
+          <div class="ci-body">
+            <div class="ci-head">
+              <span class="ci-user">${UI.esc(c.username || '影迷')}</span>
+              <span class="ci-time">${UI.esc(UI.fmtTime(c.created_at))}</span>
+              ${c.moderation_status === 'review_pending' ? '<span class="ci-pending">审核中</span>' : ''}
+            </div>
+            <p class="ci-content">${UI.esc(c.content)}</p>
+            <div class="ci-actions">
+              <button type="button" class="ci-btn ${c.liked ? 'liked' : ''}" data-act="like">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="${c.liked ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.6"><path d="M7 10v11H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h3Zm0 0 4.5-7.5A2.5 2.5 0 0 1 16 5v4h4.2a1.6 1.6 0 0 1 1.6 1.9l-1.6 9a1.6 1.6 0 0 1-1.6 1.3H7"/></svg>
+                赞 ${UI.fmtNum(c.like_count || 0)}
+              </button>
+              ${isMine ? '<button type="button" class="ci-btn danger" data-act="delete">删除</button>' : ''}
+              ${!isMine ? '<button type="button" class="ci-btn" data-act="report">举报</button>' : ''}
+            </div>
+          </div>
+        </article>`;
+    },
+
+    async loadDetailComments(movieid) {
+      const box = document.getElementById('detailReviews');
+      if (!box) return;
+      box.innerHTML = '<div class="sk-line w80"></div><div class="sk-line w60"></div>'.repeat(2);
+      const me = Net.currentUser();
+      const myId = me ? Number(me.userid) : 0;
+      const self = this;
+
+      const render = async () => {
+        try {
+          const res = await Api.comments(movieid, { page: 1, page_size: 20 });
+          const items = (res.data && res.data.items) || [];
+          box.innerHTML = items.length
+            ? items.map(c => this.commentItemHtml(c, myId)).join('')
+            : '<div class="rail-empty">还没有评论，快来抢沙发～</div>';
+          box.querySelectorAll('.comment-item').forEach(item => {
+            const id = Number(item.dataset.id);
+            item.querySelector('[data-act="like"]').addEventListener('click', async e => {
+              e.stopPropagation();
+              if (!this.requireAuth()) return;
+              try {
+                const r = await Api.toggleCommentLike(id);
+                const liked = r && r.data && r.data.liked;
+                UI.toast(liked ? '已点赞 👍' : '已取消点赞');
+                render();
+              } catch (err) {
+                UI.toast(err.detail || '操作失败', 'warn');
+              }
+            });
+            const delBtn = item.querySelector('[data-act="delete"]');
+            if (delBtn) delBtn.addEventListener('click', async e => {
+              e.stopPropagation();
+              if (!window.confirm('确定删除这条评论吗？')) return;
+              try {
+                await Api.deleteComment(id);
+                UI.toast('评论已删除', 'ok');
+                render();
+              } catch (err) {
+                UI.toast(err.detail || '删除失败', 'warn');
+              }
+            });
+            const repBtn = item.querySelector('[data-act="report"]');
+            if (repBtn) repBtn.addEventListener('click', e => {
+              e.stopPropagation();
+              this.openReportModal(id);
+            });
+          });
+        } catch (e) {
+          box.innerHTML = `<div class="rail-empty">${UI.esc(e.detail || '评论加载失败')}</div>`;
+        }
+      };
+
+      document.getElementById('commentSend').addEventListener('click', async () => {
         const input = document.getElementById('commentInput');
         const v = input.value.trim();
         if (!v) { UI.toast('请先写点内容', 'warn'); return; }
         if (!this.requireAuth()) return;
-        let local = [];
-        try { local = JSON.parse(localStorage.getItem('mrz_mycomments') || '[]'); } catch (e) { local = []; }
-        local.unshift({ movieid: Number(movie.movieid), text: v, at: new Date().toISOString() });
-        localStorage.setItem('mrz_mycomments', JSON.stringify(local));
-        input.value = '';
-        UI.toast('短评已发布（本地演示）', 'ok');
-        const u = Net.currentUser();
-        reviewsBox.insertAdjacentHTML('afterbegin', `
-          <article class="review-card full mine">
-            <div class="review-poster">${UI.posterImg(movie.picture, zh, '')}</div>
-            <div class="review-body">
-              <h4 class="review-title">我的短评</h4>
-              <div class="review-meta"><span class="review-user">${UI.esc(u ? u.username : '我')}</span><span>评论《${UI.esc(zh)}》</span></div>
-              <p class="review-content">${UI.esc(v)}</p>
-            </div>
-          </article>`);
+        if (v.length > 500) { UI.toast('评论最多 500 字', 'warn'); return; }
+        try {
+          await Api.postComment(movieid, v);
+          input.value = '';
+          UI.toast('评论发布成功', 'ok');
+          render();
+        } catch (e) {
+          UI.toast(e.detail || '评论发布失败', 'warn');
+        }
+      });
+
+      await render();
+    },
+
+    /* 举报评论弹窗 */
+    openReportModal(commentid) {
+      const reasons = [
+        ['malicious_attack', '恶意攻击'],
+        ['insulting_language', '侮辱性言论'],
+        ['harmful_information', '传播不良信息'],
+        ['excessive_promotion', '过度商业推广'],
+        ['advertisement', '广告'],
+        ['other', '其他']
+      ];
+      this.openGeneric(`
+        <h3 class="g-title">🚩 举报评论</h3>
+        <form id="reportForm" class="g-form">
+          <div class="report-reasons">
+            ${reasons.map((r, i) => `<label class="report-opt"><input type="radio" name="reason" value="${r[0]}" ${i === 0 ? 'checked' : ''}>${r[1]}</label>`).join('')}
+          </div>
+          <label class="g-field" id="reportDetailField" hidden><span>补充说明（选“其他”时必填）</span><input type="text" id="reportDetail" maxlength="500"></label>
+          <div class="g-actions">
+            <button type="button" class="btn-ghost" id="reportCancel">取消</button>
+            <button type="submit" class="btn-primary">提交举报</button>
+          </div>
+        </form>`);
+      document.getElementById('reportCancel').addEventListener('click', () => this.closeGeneric());
+      const form = document.getElementById('reportForm');
+      form.addEventListener('change', () => {
+        const v = form.querySelector('input[name="reason"]:checked').value;
+        document.getElementById('reportDetailField').hidden = v !== 'other';
+      });
+      form.addEventListener('submit', async e => {
+        e.preventDefault();
+        const reason = form.querySelector('input[name="reason"]:checked').value;
+        const detail = document.getElementById('reportDetail').value.trim();
+        try {
+          await Api.reportComment(commentid, { reason_code: reason, reason_detail: reason === 'other' ? detail : null });
+          this.closeGeneric();
+          UI.toast('举报已提交，管理员将尽快处理', 'ok');
+        } catch (err) {
+          UI.toast(err.detail || '举报失败', 'warn');
+        }
       });
     },
 
     scoreWord(v) {
-      return ({ 2: '很差', 4: '较差', 6: '还行', 8: '推荐', 10: '力荐' })[v] || '';
+      return ({ 1: '很差', 2: '较差', 3: '还行', 4: '推荐', 5: '力荐' })[v] || '';
     },
 
-    /* 构建交互式 5 星打分组件（映射 1-10 分） */
+    /* null means no rating has been selected. */
     buildStarsInput(initial, onChange, showBig) {
       const wrap = document.createElement('div');
       wrap.className = 'stars-input' + (showBig ? ' big' : '');
-      let val = initial || 0;
-      const labels = { 2: '很差', 4: '较差', 6: '还行', 8: '推荐', 10: '力荐' };
+      let val = Number.isInteger(initial) && initial >= 1 && initial <= 5 ? initial : null;
       const paint = (hover) => {
         wrap.querySelectorAll('.si-star').forEach(s => {
           const sv = Number(s.dataset.v);
-          s.classList.toggle('on', hover ? sv <= hover : sv <= val);
+          s.classList.toggle('on', hover === null ? sv <= (val === null ? -1 : val) : sv <= hover);
         });
+      };
+      /* 供“一键档位”等外部组件直接赋值 */
+      wrap.setValue = (v) => {
+        val = Number.isInteger(v) && v >= 1 && v <= 5 ? v : null;
+        paint(null);
       };
       for (let i = 1; i <= 5; i++) {
         const star = document.createElement('button');
         star.type = 'button';
-        star.className = 'si-star' + (i * 2 <= val ? ' on' : '');
-        star.dataset.v = i * 2;
-        star.title = labels[i * 2] + '（' + i * 2 + ' 分）';
+        star.className = 'si-star' + (val !== null && i <= val ? ' on' : '');
+        star.dataset.v = i;
+        star.title = i + ' 分 · ' + this.scoreWord(i);
         star.innerHTML = `<svg viewBox="0 0 24 24" width="30" height="30"><path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 16.9l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9Z"/></svg>`;
-        star.addEventListener('mouseenter', () => paint(i * 2));
+        star.addEventListener('mouseenter', () => paint(i));
         star.addEventListener('mouseleave', () => paint(null));
         star.addEventListener('click', () => {
-          val = val === i * 2 ? 0 : i * 2;
+          val = val === i ? null : i;
           paint(null);
           if (onChange) onChange(val);
         });
@@ -1066,23 +1293,32 @@
       this.quickSelections = {};
       const renderStrip = () => {
         track.innerHTML = items.map(m => {
-          const sel = this.quickSelections[m.movieid] || 0;
+          const sel = Object.hasOwn(this.quickSelections, m.movieid) ? this.quickSelections[m.movieid] : null;
           const zh = m.name_zh || m.moviename;
           return `
             <div class="quick-card" data-id="${m.movieid}">
               ${UI.posterImg(m.picture, zh, 'quick-poster')}
               <div class="quick-name">${UI.esc(zh)}</div>
-              <div class="quick-stars" data-movie="${m.movieid}">${'<button type="button" class="qs-star" data-v="2">★</button><button type="button" class="qs-star" data-v="4">★</button><button type="button" class="qs-star" data-v="6">★</button><button type="button" class="qs-star" data-v="8">★</button><button type="button" class="qs-star" data-v="10">★</button>'}</div>
+              <div class="quick-score-pills" data-movie="${m.movieid}">
+                ${[1, 2, 3, 4, 5].map(v => `<button type="button" class="qsp" data-v="${v}" title="${v} 分 · ${this.scoreWord(v)}">${v}★</button>`).join('')}
+              </div>
+              <div class="quick-score-word">${sel === null ? '' : sel + '分 · ' + this.scoreWord(sel)}</div>
             </div>`;
         }).join('');
         track.querySelectorAll('.quick-card').forEach(card => {
           const id = Number(card.dataset.id);
-          const stars = card.querySelectorAll('.qs-star');
-          const paint = () => stars.forEach(s => s.classList.toggle('on', Number(s.dataset.v) <= (this.quickSelections[id] || 0)));
+          const pills = card.querySelectorAll('.qsp');
+          const wordEl = card.querySelector('.quick-score-word');
+          const paint = () => {
+            const selected = Object.hasOwn(this.quickSelections, id) ? this.quickSelections[id] : null;
+            pills.forEach(s => s.classList.toggle('active', selected !== null && Number(s.dataset.v) === selected));
+            wordEl.textContent = selected === null ? '' : selected + '分 · ' + this.scoreWord(selected);
+          };
           paint();
-          stars.forEach(s => s.addEventListener('click', () => {
+          pills.forEach(s => s.addEventListener('click', () => {
             const v = Number(s.dataset.v);
-            this.quickSelections[id] = this.quickSelections[id] === v ? 0 : v;
+            if (this.quickSelections[id] === v) delete this.quickSelections[id];
+            else this.quickSelections[id] = v;
             paint();
             this.updateBatchBtn();
           }));
@@ -1092,25 +1328,24 @@
         });
       };
       renderStrip();
-      UI.bindRailPager(track, document.getElementById('simRail-pager') && null, null, null);
 
       const btn = document.getElementById('batchSubmitBtn');
       this.updateBatchBtn = () => {
-        const n = Object.values(this.quickSelections).filter(Boolean).length;
+        const n = Object.keys(this.quickSelections).length;
         btn.textContent = '批量提交评分 (' + n + ')';
         btn.disabled = n === 0;
       };
       btn.addEventListener('click', async () => {
         if (!this.requireAuth()) return;
         const ids = [], scores = [];
-        Object.keys(this.quickSelections).forEach(id => {
-          if (this.quickSelections[id]) { ids.push(Number(id)); scores.push(this.quickSelections[id]); }
-        });
+        Object.keys(this.quickSelections).forEach(id => { ids.push(Number(id)); scores.push(this.quickSelections[id]); });
         if (!ids.length) return;
         btn.disabled = true;
         try {
           const res = await Api.submitRatings(ids, scores);
-          UI.toast('批量评分成功，共 ' + res.count + ' 部 🎉', 'ok');
+          const refreshMessage = Net.mode !== 'real' ? ''
+            : res.recommendation_refresh_queued ? '；推荐正在后台刷新' : '；推荐刷新任务未提交';
+          UI.toast('批量评分成功，共 ' + res.count + ' 部' + refreshMessage, 'ok');
           this.quickSelections = {};
           renderStrip();
           this.updateBatchBtn();
@@ -1151,7 +1386,7 @@
             <div class="rate-banner-emoji">⭐</div>
             <div>
               <h1 class="page-title">热烈欢迎用户：<b>${UI.esc(user ? user.username : '')}</b>，请您为以下电影打分：</h1>
-              <div class="page-sub">您的评分将写入 personalratings 表，并作为 Spark ALS 协同过滤模型的冷启动输入</div>
+            <div class="page-sub">新评分会触发推荐列表后台刷新，并用于后续离线 ALS 模型训练</div>
             </div>
             <button type="button" class="btn-ghost" id="ratedListBtn">🎞️ 已评清单</button>
             <button type="button" class="btn-ghost" id="reshuffleBtn">🔄 换一批</button>
@@ -1193,31 +1428,34 @@
               ${UI.posterImg(m.picture, zh, 'rate-card-poster')}
               <div class="rate-card-name">${UI.esc(zh)}</div>
               <div class="rate-card-sub">${UI.esc(UI.fmtYear(m.releasetime) || '')}${m.averating ? ' · 均分 ' + UI.fmtRating(m.averating) : ''}</div>
-              <div class="rate-card-stars">${'<button type="button" class="rc-star" data-v="2">★</button><button type="button" class="rc-star" data-v="4">★</button><button type="button" class="rc-star" data-v="6">★</button><button type="button" class="rc-star" data-v="8">★</button><button type="button" class="rc-star" data-v="10">★</button>'}</div>
+              <div class="rate-card-chips">
+                ${[1, 2, 3, 4, 5].map(v => `<button type="button" class="rc-chip" data-v="${v}" title="${v} 分 · ${self.scoreWord(v)}">${v}★<i>${self.scoreWord(v)}</i></button>`).join('')}
+              </div>
               <div class="rate-card-word"></div>
             </div>`;
         }).join('');
 
-        const words = { 2: '很差', 4: '较差', 6: '还行', 8: '推荐', 10: '力荐' };
+        const words = self.scoreWord.bind(self);
         grid.querySelectorAll('.rate-card').forEach(card => {
           const id = Number(card.dataset.id);
-          const stars = card.querySelectorAll('.rc-star');
+          const chips = card.querySelectorAll('.rc-chip');
           const wordEl = card.querySelector('.rate-card-word');
           const paint = () => {
-            const v = self.rateSelections[id] || 0;
-            stars.forEach(s => s.classList.toggle('on', Number(s.dataset.v) <= v));
-            wordEl.textContent = v ? v + '分 · ' + words[v] : '';
+            const v = Object.hasOwn(self.rateSelections, id) ? self.rateSelections[id] : null;
+            chips.forEach(s => s.classList.toggle('active', v !== null && Number(s.dataset.v) === v));
+            wordEl.textContent = v === null ? '' : v + '分 · ' + words(v);
           };
-          stars.forEach(s => s.addEventListener('click', () => {
+          chips.forEach(s => s.addEventListener('click', () => {
             const v = Number(s.dataset.v);
-            self.rateSelections[id] = self.rateSelections[id] === v ? 0 : v;
+            if (self.rateSelections[id] === v) delete self.rateSelections[id];
+            else self.rateSelections[id] = v;
             paint();
             updateProgress();
           }));
         });
 
         function updateProgress() {
-          const n = Object.values(self.rateSelections).filter(Boolean).length;
+          const n = Object.keys(self.rateSelections).length;
           document.getElementById('rateCount').textContent = n;
           document.getElementById('rateProgressBar').style.width = (n / 10 * 100) + '%';
           document.getElementById('submitAllBtn').disabled = n < 10;
@@ -1233,14 +1471,14 @@
         if (!this.requireAuth()) return;
         const ids = [], scores = [];
         Object.keys(this.rateSelections).forEach(id => {
-          if (this.rateSelections[id]) { ids.push(Number(id)); scores.push(this.rateSelections[id]); }
+          if (Object.hasOwn(this.rateSelections, id)) { ids.push(Number(id)); scores.push(this.rateSelections[id]); }
         });
         if (ids.length < 10) { UI.toast('请为全部 10 部电影打分', 'warn'); return; }
         const btn = document.getElementById('submitAllBtn');
         btn.disabled = true;
         btn.textContent = '提交中…';
         try {
-          await Api.submitRatings(ids, scores);
+          const ratingResult = await Api.submitRatings(ids, scores);
           const box = document.createElement('div');
           box.className = 'rate-success-panel';
           box.innerHTML = `
@@ -1248,7 +1486,7 @@
             <h2>亲爱的用户：${UI.esc(user.username)}，祝贺评分成功！</h2>
             <p>您的偏好已记入数据库 personalratings 表，共 ${ids.length} 部电影</p>
             <button type="button" class="btn-gold lg" id="goRecFromRate">✨ 点击这里为您推荐电影</button>
-            <div class="rate-success-panel-note">即将调用 Spark ALS 协同过滤引擎计算您的专属片单</div>`;
+            <div class="rate-success-panel-note">${Net.mode !== 'real' ? '提交后可查看演示推荐列表' : ratingResult.recommendation_refresh_queued ? '推荐结果正在后台更新，完成后打开推荐页即可查看' : '评分已保存，但刷新任务未提交'}</div>`;
           view.querySelector('.rate-footer').insertAdjacentElement('afterend', box);
           box.scrollIntoView({ behavior: 'smooth', block: 'center' });
           document.getElementById('goRecFromRate').addEventListener('click', () => { location.hash = '#/recommend'; });
@@ -1261,6 +1499,30 @@
     },
 
     /* ================= 猜你喜欢（推荐结果） ================= */
+    recCacheKey() {
+      const user = Net.currentUser();
+      return 'mrz_rec_cache_' + (user ? user.userid : 0);
+    },
+    saveRecCache(requestId, items) {
+      try {
+        sessionStorage.setItem(this.recCacheKey(), JSON.stringify({ request_id: requestId, items }));
+      } catch (e) { /* 忽略容量限制 */ }
+    },
+    async enrichRecItems(items) {
+      if (Net.mode !== 'real' || !items || !items.length) return items;
+      return Promise.all(items.map(async it => {
+        try {
+          const d = await Api.movieDetail(it.movieid);
+          const m = d.data;
+          return Object.assign({}, it, {
+            picture: m.picture, averating: m.averating, numrating: m.numrating,
+            typelist: m.typelist, description: m.description, director: m.director,
+            leadactors: m.leadactors, releasetime: m.releasetime
+          });
+        } catch (e) { return it; }
+      }));
+    },
+
     async loadRecommend() {
       const view = document.getElementById('view');
       const user = Net.currentUser();
@@ -1270,7 +1532,7 @@
             <div>
               <h1 class="page-title">🎯 亲爱的用户：<b>${UI.esc(user ? user.username : '')}</b>，猜您喜欢的电影</h1>
               <div class="rec-badges">
-                <span class="alg-badge"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M13 2 4.5 13.5H11L10 22l8.5-11.5H12Z"/></svg>Spark ALS 协同过滤引擎已为您精准匹配 Top 10 佳片</span>
+                <span class="alg-badge"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M13 2 4.5 13.5H11L10 22l8.5-11.5H12Z"/></svg>ALS 个性化排序 · 最多 Top 20</span>
               </div>
             </div>
             <div class="rec-actions">
@@ -1282,71 +1544,100 @@
         </section>`;
 
       const body = document.getElementById('recBody');
+
+      /* 上次成功渲染的结果缓存：进出详情页/网络异常时兜底,内容不再消失 */
+      let cached = null;
+      try { cached = JSON.parse(sessionStorage.getItem(this.recCacheKey()) || 'null'); } catch (e) { cached = null; }
+
       let bag = null;
+      let fetchFailed = false;
       try {
         bag = await Api.recommendResult();
       } catch (e) {
-        bag = null;
+        fetchFailed = true;
       }
 
-      const items = bag && bag.items ? bag.items : [];
-      this.recRequestId = bag ? bag.request_id : null;
+      let items = (bag && bag.items && bag.items.length) ? bag.items
+        : (cached && cached.items && cached.items.length) ? cached.items : [];
+      const usingCached = !(bag && bag.items && bag.items.length);
+      this.recRequestId = (bag && bag.request_id) || (cached && cached.request_id) || null;
 
-      /* 真实接口的推荐项不含海报/简介，逐部补拉详情以还原卡片信息 */
-      if (Net.mode === 'real' && items.length) {
-        items.length = 0;
-        const enriched = await Promise.all((bag.items || []).map(async it => {
-          try {
-            const d = await Api.movieDetail(it.movieid);
-            const m = d.data;
-            return Object.assign({}, it, {
-              picture: m.picture, averating: m.averating, numrating: m.numrating,
-              typelist: m.typelist, description: m.description, director: m.director,
-              leadactors: m.leadactors, releasetime: m.releasetime
-            });
-          } catch (e) { return it; }
-        }));
-        items.push(...enriched);
-      }
-
+      /* 没有任何结果：空状态 + 自动触发一次生成,无需手动点按钮 */
       if (!items.length) {
         body.innerHTML = `
           <div class="state-box rec-empty">
             <div class="state-ico">🎯</div>
-            <div class="state-title">还没有为您生成的推荐结果</div>
-            <div class="state-sub">${Net.mode === 'mock' ? '先参与打分，再触发 ALS 引擎为您生成专属片单' : '点击下方按钮触发 Spark ALS 推荐任务（生成后结果将保存在数据库）'}</div>
+            <div class="state-title">正在为您准备推荐结果…</div>
+            <div class="state-sub">${Net.mode === 'mock' ? '首次进入将自动生成推荐列表' : '系统正在读取离线 ALS 候选并更新您的推荐列表'}</div>
             <button type="button" class="btn-gold lg" id="recGenerateBtn">✨ 生成我的专属推荐</button>
           </div>`;
         document.getElementById('recGenerateBtn').addEventListener('click', () => this.runSparkFlow(body));
+        if (!this.state.recAutoFired) {
+          this.state.recAutoFired = true;
+          setTimeout(() => this.runSparkFlow(body), 500);
+        }
         return;
       }
 
+      /* 真实模式：补拉海报/简介详情 */
+      items = await this.enrichRecItems(items);
+      this.saveRecCache(this.recRequestId, items);
       this.renderRecommendResult(body, items);
+      if (usingCached) {
+        UI.toast(fetchFailed ? '网络异常，当前显示最近一次推荐结果' : '当前显示最近一次推荐结果', 'warn');
+      }
+
+      /* 评分触发的后台刷新：不阻塞渲染,完成后自动更新视图 */
+      const pendingRefreshId = Net.mode === 'real'
+        ? sessionStorage.getItem('recommendation_refresh_request_id') : null;
+      if (pendingRefreshId && this.recRequestId !== pendingRefreshId) {
+        this.waitForRecommendationRequest(pendingRefreshId, bag).then(async newer => {
+          if (newer && newer.items && newer.items.length && newer.request_id === pendingRefreshId) {
+            sessionStorage.removeItem('recommendation_refresh_request_id');
+            const enr = await this.enrichRecItems(newer.items);
+            this.recRequestId = newer.request_id;
+            this.saveRecCache(newer.request_id, enr);
+            if (document.getElementById('recBody') === body) {
+              this.renderRecommendResult(body, enr);
+              UI.toast('推荐列表已更新 ✨', 'ok');
+            }
+          }
+        });
+      }
+    },
+
+    async waitForRecommendationRequest(requestId, initialResult, timeoutMs = 15000) {
+      let result = initialResult;
+      const deadline = Date.now() + timeoutMs;
+      while ((!result || result.request_id !== requestId) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        try { result = await Api.recommendResult(); } catch (e) { /* Keep the last readable result. */ }
+      }
+      return result;
     },
 
     renderRecommendResult(body, items) {
-      const fmtScore = v => (v === null || v === undefined || isNaN(Number(v)) ? '—' : Number(v).toFixed(2));
-      const fmtPct = p => (p === null ? '—' : p + '%');
+      const fmtScore = v => (v === null || v === undefined || isNaN(Number(v)) ? '—' : Number(v).toFixed(3));
       const top3 = items.slice(0, 3);
       const rest = items.slice(3);
       const featSlides = top3.map((it, i) => {
         const movie = this.resolveRecMovie(it);
         const zh = it.name_zh || it.moviename || '';
-        const score = Number(it.prediction_score);
-        const pct = Api.matchPercent(score);
+        const score = it.prediction_score == null ? null : Number(it.prediction_score);
+        const source = it.recommendation_source === 'popular_fallback' ? '热门补位'
+          : it.recommendation_source === 'legacy' ? '历史推荐' : 'ALS 个性化';
         const crew = movie && movie.director
           ? `<div class="feat-crew">导演：${UI.esc(movie.director)}${movie.leadactors ? ' · 主演：' + UI.esc(String(movie.leadactors).slice(0, 60)) : ''}</div>` : '';
         return `
           <div class="feat-slide ${i === 0 ? 'active' : ''}" data-i="${i}" data-id="${it.movieid}">
             <div class="feat-poster">${UI.posterImg(it.picture || (movie && movie.picture), zh, '')}</div>
             <div class="feat-info">
-              <div class="feat-badges"><span class="feat-rank">TOP ${it.position}</span><span class="feat-alg">Spark ALS</span></div>
+              <div class="feat-badges"><span class="feat-rank">TOP ${it.position}</span><span class="feat-alg">${source}</span></div>
               <h3 class="feat-name">${UI.esc(zh)}</h3>
               <div class="feat-en">${UI.esc(it.moviename || '')}</div>
               ${crew}
               <div class="feat-scores">
-                <span class="feat-score">推荐指数 <b>${fmtScore(score)}</b></span>
-                <span class="feat-match">匹配度 <b>${fmtPct(pct)}</b></span>
+                <span class="feat-score">本列表排序分 <b>${fmtScore(score)}</b></span>
               </div>
               <p class="feat-desc">${UI.esc(movie ? (movie.tagline || (movie.description ? String(movie.description).slice(0, 120) + '…' : '暂无简介')) : '暂无简介')}</p>
               <div class="feat-actions">
@@ -1376,18 +1667,19 @@
         <div class="rec-grid" id="recGrid">
           ${items.map(it => {
             const zh = it.name_zh || it.moviename;
-            const score = Number(it.prediction_score);
-            const pct = Api.matchPercent(score);
+            const score = it.prediction_score == null ? null : Number(it.prediction_score);
+            const source = it.recommendation_source === 'popular_fallback' ? '热门补位'
+              : it.recommendation_source === 'legacy' ? '历史推荐' : 'ALS 个性化';
             return `
-              <article class="rec-card" data-id="${it.movieid}" data-score="${isNaN(score) ? '' : score}">
+              <article class="rec-card" data-id="${it.movieid}" data-score="${score === null || isNaN(score) ? '' : score}">
                 <div class="poster">
                   ${UI.posterImg(it.picture, zh, '')}
                   <span class="rank-badge r${Math.min(3, it.position)}">${it.position}</span>
-                  <span class="rec-score-badge">${fmtScore(score)}<i>分</i></span>
+                  <span class="rec-score-badge">${fmtScore(score)}<i>排序分</i></span>
                 </div>
                 <h3 class="mc-name">${UI.esc(zh)}</h3>
                 <div class="mc-sub">${UI.esc(it.moviename || '')}</div>
-                <div class="rec-match">匹配度 ${fmtPct(pct)}</div>
+                <div class="rec-match">${source} · 本列表排序分 ${fmtScore(score)}</div>
                 <div class="rec-card-actions">
                   <button type="button" class="pa-btn primary" data-act="detail">查看详情</button>
                   <button type="button" class="pa-btn" data-act="not">不感兴趣</button>
@@ -1418,7 +1710,7 @@
         e.stopPropagation();
         const id = Number(b.dataset.id);
         this.trackRecEvent(id, 'not_interested');
-        UI.toast('已记录“不感兴趣”，将优化您的推荐', 'ok');
+        UI.toast('已记录“不感兴趣”反馈', 'ok');
         const card = b.closest('.rec-card') || b.closest('.feat-slide');
         if (card) card.style.display = 'none';
       }));
@@ -1489,11 +1781,14 @@
 
       /* 真实模式：并行调用生成接口 */
       let genError = null;
+      let genResult = null;
       let genPromise = Promise.resolve();
       if (Net.mode === 'real') {
-        genPromise = Api.generateRecommend().catch(e => { genError = e; });
+        genPromise = Api.generateRecommend().then(result => { genResult = result; })
+          .catch(e => { genError = e; });
       } else {
-        genPromise = Api.generateRecommend().catch(e => { genError = e; });
+        genPromise = Api.generateRecommend().then(result => { genResult = result; })
+          .catch(e => { genError = e; });
       }
 
       setTimeout(() => mark(2, false), t1);
@@ -1503,30 +1798,73 @@
         bar.style.width = '100%';
         mark(4, true);
         await genPromise;
-        await new Promise(r => setTimeout(r, 700));
+
+        if (!genError) {
+          /* 提交成功（202）：轮询任务状态直到完成（动效保持显示） */
+          if (genResult && genResult.task_id) {
+            const step3 = layer.querySelector('.spark-step[data-step="3"] span:last-child');
+            if (step3) step3.textContent = '正在从 50,581 部影片中匹配 Top 10 推荐结果…（任务 ' + genResult.task_id.slice(0, 8) + '）';
+            let state = null;
+            const deadline = Date.now() + 90000;
+            while (Date.now() < deadline) {
+              try {
+                const t = await Api.recommendTask(genResult.task_id);
+                state = t.state;
+                if (state === 'SUCCESS' || state === 'FAILURE') break;
+              } catch (e) {
+                /* 任务状态过期(404)时直接查结果 */
+                break;
+              }
+              await new Promise(r => setTimeout(r, 1500));
+            }
+            if (state === 'FAILURE') {
+              UI.toast('推荐任务执行失败，请稍后重试', 'warn');
+            }
+          }
+        }
+
+        await new Promise(r => setTimeout(r, 500));
         layer.hidden = true;
         if (genError) {
           UI.toast(genError.detail || '推荐生成失败', 'warn');
           if (genError.status === 503) {
-            UI.toast('推荐生成任务服务尚未配置（后端 Celery/Spark 未启用）', 'warn');
+            UI.toast('推荐生成任务服务尚未配置（请启动 Redis 和 Celery Worker）', 'warn');
           }
         } else {
           UI.toast('Spark ALS 计算完成，正在为您呈现专属片单 ✨', 'ok');
         }
         if (bodyEl) {
           try {
-            const bag = await Api.recommendResult();
+            let bag = await Api.recommendResult();
+            if (genResult && genResult.request_id) {
+              bag = await this.waitForRecommendationRequest(genResult.request_id, bag);
+              if (bag && bag.request_id === genResult.request_id) {
+                UI.toast('推荐列表已更新，正在为您呈现结果', 'ok');
+              }
+            }
             this.recRequestId = bag ? bag.request_id : null;
-            const items = bag && bag.items ? bag.items : [];
-            if (items.length) this.renderRecommendResult(bodyEl, items);
-            else {
-              bodyEl.innerHTML = `
-                <div class="state-box">
-                  <div class="state-ico">🎯</div>
-                  <div class="state-title">推荐任务已提交</div>
-                  <div class="state-sub">${Net.mode === 'real' ? '后端任务队列尚未产出结果，请稍后刷新页面查看（或演示模式下自动生成）' : '暂时没有可展示的推荐结果'}</div>
-                  <button type="button" class="btn-primary" onclick="location.reload()">刷新查看</button>
-                </div>`;
+            let items = bag && bag.items ? bag.items : [];
+            if (items.length) {
+              items = await this.enrichRecItems(items);
+              this.saveRecCache(this.recRequestId, items);
+              this.renderRecommendResult(bodyEl, items);
+            } else {
+              /* 生成中:先尝试用缓存内容,避免页面空白 */
+              let cached = null;
+              try { cached = JSON.parse(sessionStorage.getItem(this.recCacheKey()) || 'null'); } catch (e) { cached = null; }
+              if (cached && cached.items && cached.items.length) {
+                this.recRequestId = cached.request_id || this.recRequestId;
+                this.renderRecommendResult(bodyEl, cached.items);
+                UI.toast('推荐任务已提交,当前先显示最近一次结果', 'warn');
+              } else {
+                bodyEl.innerHTML = `
+                  <div class="state-box">
+                    <div class="state-ico">🎯</div>
+                    <div class="state-title">推荐任务已提交</div>
+                    <div class="state-sub">${Net.mode === 'real' ? '后端任务队列尚未产出结果，请稍后刷新页面查看（或演示模式下自动生成）' : '暂时没有可展示的推荐结果'}</div>
+                    <button type="button" class="btn-primary" onclick="location.reload()">刷新查看</button>
+                  </div>`;
+              }
             }
           } catch (e) {
             UI.toast('读取推荐结果失败：' + (e.detail || ''), 'warn');
@@ -1536,23 +1874,46 @@
       setTimeout(done, total + 200);
     },
 
-    /* ================= 高分口碑榜 ================= */
+    /* ================= 全部影片（原高分口碑榜） ================= */
     async loadTop() {
       const view = document.getElementById('view');
       view.innerHTML = `
         <section class="page">
           <div class="page-head">
-            <h1 class="page-title">🏆 高分口碑榜</h1>
-            <div class="page-sub">按系统综合评分排序 · 前 30 名</div>
+            <h1 class="page-title">🎬 全部影片</h1>
+            <div class="page-sub">浏览数据库中全部影片,可按评分/热度/上映时间排序</div>
+            <div class="sort-tabs" id="topSortTabs">
+              <button type="button" class="sort-tab ${this.state.search.sort === 'rating' ? 'active' : ''}" data-sort="rating">评分最高</button>
+              <button type="button" class="sort-tab ${this.state.search.sort === 'popularity' ? 'active' : ''}" data-sort="popularity">热度最高</button>
+              <button type="button" class="sort-tab ${this.state.search.sort === 'release_time' ? 'active' : ''}" data-sort="release_time">最新上映</button>
+            </div>
           </div>
           <div id="topGrid" class="movie-grid">${UI.skeletonCards(12)}</div>
+          <div id="topPager" class="pager"></div>
         </section>`;
+      document.getElementById('topSortTabs').querySelectorAll('.sort-tab').forEach(t => t.addEventListener('click', () => {
+        this.state.search.sort = t.dataset.sort;
+        this.state.topPage = 1;
+        this.loadTop();
+      }));
+
       const grid = document.getElementById('topGrid');
+      const page = this.state.topPage || 1;
       try {
-        const res = await Api.movies({ sort_by: 'rating', order: 'desc', page: 1, page_size: 30 });
+        const res = await Api.movies({
+          sort_by: this.state.search.sort, order: 'desc',
+          page, page_size: 24
+        });
         const items = res.data.items || [];
-        grid.innerHTML = items.map((m, i) => this.movieCard(m, { rank: i + 1 })).join('');
+        const total = res.data.total || 0;
+        grid.innerHTML = items.length ? items.map(m => this.movieCard(m, {})).join('')
+          : '<div class="state-box"><div class="state-ico">🎬</div><div class="state-title">暂无影片</div></div>';
         this.bindCardActions(grid);
+        this.renderPager('topPager', total, 24, page, p => {
+          this.state.topPage = p;
+          this.loadTop();
+          UI.scrollTop('smooth');
+        });
       } catch (e) {
         grid.innerHTML = `<div class="state-box"><div class="state-ico">⚠️</div><div class="state-title">加载失败</div><div class="state-sub">${UI.esc(e.detail || '')}</div></div>`;
       }
@@ -1565,19 +1926,101 @@
         <section class="page">
           <div class="page-head">
             <h1 class="page-title">💬 热门影评</h1>
-            <div class="page-sub">编辑部精选 · 深度影评与口碑社区</div>
+            <div class="page-sub">选择任意电影查看其评论区,也可以点进电影详情页写短评</div>
+          </div>
+          <div class="review-picker">
+            <span class="review-picker-label">选择电影:</span>
+            <select id="reviewMovieSelect" class="movie-select"></select>
+            <button type="button" class="btn-ghost sm" id="reviewGoMovie">查看电影详情 »</button>
           </div>
           <div id="reviewsList"></div>
+          <div id="reviewsPager" class="pager"></div>
         </section>`;
       const list = document.getElementById('reviewsList');
-      list.innerHTML = '<div class="sk-line w80"></div><div class="sk-line w60"></div>'.repeat(3);
+      const select = document.getElementById('reviewMovieSelect');
+
+      /* 下拉电影列表:评分榜前 60 部 + 内置精选影片 */
+      let movies = [];
       try {
-        const reviews = await Api.reviews();
-        list.innerHTML = reviews.map(r => this.reviewCard(r, true)).join('');
-        this.bindReviewActions(list);
+        const res = await Api.movies({ sort_by: 'rating', order: 'desc', page: 1, page_size: 60 });
+        movies = res.data.items || [];
       } catch (e) {
-        list.innerHTML = `<div class="state-box"><div class="state-ico">⚠️</div><div class="state-title">加载失败</div><div class="state-sub">${UI.esc(e.detail || '')}</div></div>`;
+        movies = [];
       }
+      if (Net.mode === 'mock' && window.MOCK_MOVIES && (!movies.length)) {
+        movies = window.MOCK_MOVIES.slice(0, 60).map(m => ({
+          movieid: m.movieid, moviename: m.moviename, name_zh: m.name_zh
+        }));
+      }
+      select.innerHTML = movies.map(m => {
+        const zh = m.name_zh || m.moviename || '';
+        return `<option value="${m.movieid}">${UI.esc(zh)}${m.name_zh && m.moviename ? ' · ' + UI.esc(m.moviename) : ''}</option>`;
+      }).join('') || '<option value="">暂无影片</option>';
+
+      const self = this;
+      const renderComments = async (page) => {
+        const movieid = Number(select.value);
+        if (!movieid) {
+          list.innerHTML = '<div class="rail-empty">暂无影片可选</div>';
+          return;
+        }
+        list.innerHTML = '<div class="sk-line w80"></div><div class="sk-line w60"></div>'.repeat(3);
+        try {
+          const res = await Api.comments(movieid, { page, page_size: 10 });
+          const items = (res.data && res.data.items) || [];
+          const total = (res.data && res.data.total) || 0;
+          const me = Net.currentUser();
+          const myId = me ? Number(me.userid) : 0;
+          list.innerHTML = items.length
+            ? items.map(c => this.commentItemHtml(c, myId)).join('')
+            : '<div class="rail-empty">这部电影还没有评论,点右上角「查看电影详情」去写第一条短评吧</div>';
+          /* 绑定点赞/删除/举报(复用详情页评论逻辑) */
+          list.querySelectorAll('.comment-item').forEach(item => {
+            const id = Number(item.dataset.id);
+            item.querySelector('[data-act="like"]').addEventListener('click', async e => {
+              e.stopPropagation();
+              if (!this.requireAuth()) return;
+              try {
+                const r = await Api.toggleCommentLike(id);
+                UI.toast((r && r.data && r.data.liked) ? '已点赞 👍' : '已取消点赞');
+                renderComments(page);
+              } catch (err) {
+                UI.toast(err.detail || '操作失败', 'warn');
+              }
+            });
+            const delBtn = item.querySelector('[data-act="delete"]');
+            if (delBtn) delBtn.addEventListener('click', async e => {
+              e.stopPropagation();
+              if (!window.confirm('确定删除这条评论吗？')) return;
+              try {
+                await Api.deleteComment(id);
+                UI.toast('评论已删除', 'ok');
+                renderComments(page);
+              } catch (err) {
+                UI.toast(err.detail || '删除失败', 'warn');
+              }
+            });
+            const repBtn = item.querySelector('[data-act="report"]');
+            if (repBtn) repBtn.addEventListener('click', e => {
+              e.stopPropagation();
+              this.openReportModal(id);
+            });
+          });
+          this.renderPager('reviewsPager', total, 10, page, p => {
+            renderComments(p);
+            UI.scrollTop('smooth');
+          });
+        } catch (e) {
+          list.innerHTML = `<div class="state-box"><div class="state-ico">⚠️</div><div class="state-title">评论加载失败</div><div class="state-sub">${UI.esc(e.detail || '')}</div></div>`;
+        }
+      };
+
+      select.addEventListener('change', () => renderComments(1));
+      document.getElementById('reviewGoMovie').addEventListener('click', () => {
+        const id = select.value;
+        if (id) location.hash = '#/movie/' + id;
+      });
+      await renderComments(1);
     },
 
     /* ================= 我的评分 ================= */
@@ -1635,11 +2078,11 @@
           const widget = this.buildStarsInput(sel, v => { sel = v; }, false);
           starsWrap.appendChild(widget);
           row.querySelector('.myrate-save').addEventListener('click', async () => {
-            if (!sel) { UI.toast('请先选择评分', 'warn'); return; }
+          if (sel === null) { UI.toast('请先选择评分', 'warn'); return; }
             try {
-              await Api.submitRatings([id], [sel]);
+              const ratingResult = await Api.submitRatings([id], [sel]);
               row.querySelector('.myrate-score').innerHTML = UI.fmtRating(sel) + '<i>分</i>';
-              UI.toast('评分已更新', 'ok');
+              UI.toast(Net.mode !== 'real' ? '评分已更新' : ratingResult.recommendation_refresh_queued ? '评分已更新，推荐正在后台刷新' : '评分已更新，推荐刷新任务未提交', 'ok');
             } catch (e) {
               UI.toast(e.detail || '更新失败', 'warn');
             }
@@ -1745,6 +2188,327 @@
       await load();
     },
 
+    /* ================= 我的评论 ================= */
+    async loadMyComments() {
+      const view = document.getElementById('view');
+      view.innerHTML = `
+        <section class="page">
+          <div class="page-head">
+            <h1 class="page-title">💬 我的评论</h1>
+            <div class="page-sub">这里可以看到你发表过的所有短评,可删除自己的评论</div>
+          </div>
+          <div id="myCommentsList"></div>
+          <div id="myCommentsPager" class="pager"></div>
+        </section>`;
+      const list = document.getElementById('myCommentsList');
+      await this.renderMyCommentsPage(1, list);
+    },
+
+    async renderMyCommentsPage(page, list) {
+      list.innerHTML = '<div class="sk-line w80"></div><div class="sk-line w60"></div>'.repeat(3);
+      try {
+        const res = await Api.myComments({ page, page_size: 20 });
+        const items = (res.data && res.data.items) || [];
+        const total = (res.data && res.data.total) || 0;
+        if (!items.length) {
+          list.innerHTML = `
+            <div class="state-box">
+              <div class="state-ico">💬</div>
+              <div class="state-title">还没有发表过评论</div>
+              <div class="state-sub">去电影详情页写一条短评吧</div>
+              <button type="button" class="btn-primary" onclick="location.hash='#/'">去逛逛首页</button>
+            </div>`;
+          return;
+        }
+        list.innerHTML = items.map(c => {
+          const zh = c.name_zh || c.moviename || '';
+          return `
+            <article class="mycomment-row" data-movie="${c.movieid}">
+              ${UI.posterImg(c.picture, zh, 'mycomment-poster')}
+              <div class="mycomment-body">
+                <div class="mycomment-head">
+                  <span class="mycomment-movie">《${UI.esc(zh)}》</span>
+                  <span class="mycomment-time">${UI.esc(UI.fmtTime(c.created_at))}</span>
+                  ${c.moderation_status === 'review_pending' ? '<span class="ci-pending">审核中</span>' : ''}
+                </div>
+                <p class="mycomment-content">${UI.esc(c.content)}</p>
+              </div>
+              <div class="mycomment-actions">
+                <button type="button" class="btn-ghost sm" data-act="movie">查看电影</button>
+                <button type="button" class="btn-ghost sm danger-btn" data-act="delete" data-id="${c.commentid}">删除</button>
+              </div>
+            </article>`;
+        }).join('');
+
+        list.querySelectorAll('.mycomment-row').forEach(row => {
+          row.addEventListener('click', e => {
+            if (e.target.closest('[data-act]')) return;
+            location.hash = '#/movie/' + row.dataset.movie;
+          });
+          const mvBtn = row.querySelector('[data-act="movie"]');
+          if (mvBtn) mvBtn.addEventListener('click', () => { location.hash = '#/movie/' + row.dataset.movie; });
+          const delBtn = row.querySelector('[data-act="delete"]');
+          if (delBtn) delBtn.addEventListener('click', async e => {
+            e.stopPropagation();
+            if (!window.confirm('确定删除这条评论吗？')) return;
+            try {
+              await Api.deleteComment(Number(delBtn.dataset.id));
+              UI.toast('评论已删除', 'ok');
+              this.renderMyCommentsPage(page, list);
+            } catch (err) {
+              UI.toast(err.detail || '删除失败', 'warn');
+            }
+          });
+        });
+
+        this.renderPager('myCommentsPager', total, 20, page, p => {
+          this.renderMyCommentsPage(p, list);
+          UI.scrollTop('smooth');
+        });
+      } catch (e) {
+        list.innerHTML = `<div class="state-box"><div class="state-ico">⚠️</div><div class="state-title">加载失败</div><div class="state-sub">${UI.esc(e.detail || '')}</div></div>`;
+      }
+    },
+
+    /* ================= 用户反馈(搜不到电影) ================= */
+    openFeedbackForm() {
+      this.openGeneric(`
+        <h3 class="g-title">📮 向管理员反馈缺失电影</h3>
+        <form id="feedbackForm" class="g-form">
+          <label class="g-field"><span>电影名称 / 关键词 *</span><input type="text" id="fbMoviename" placeholder="例如:流浪地球" maxlength="500"></label>
+          <label class="g-field"><span>补充说明(年份/导演/主演等,选填)</span><textarea id="fbNote" rows="3" maxlength="1000" placeholder="例如:2019 年上映,导演郭帆,主演吴京"></textarea></label>
+          <div class="g-field"><span style="color:var(--text3);font-size:11.5px">管理员核实后会将影片补录到数据库,处理结果可在「我的反馈」中查看</span></div>
+          <div class="g-actions">
+            <button type="button" class="btn-ghost" id="fbCancel">取消</button>
+            <button type="submit" class="btn-primary">提交反馈</button>
+          </div>
+        </form>`);
+      document.getElementById('fbCancel').addEventListener('click', () => this.closeGeneric());
+      document.getElementById('feedbackForm').addEventListener('submit', async e => {
+        e.preventDefault();
+        const moviename = document.getElementById('fbMoviename').value.trim();
+        const note = document.getElementById('fbNote').value.trim();
+        if (!moviename) { UI.toast('请填写电影名称或关键词', 'warn'); return; }
+        try {
+          await Api.createFeedback(moviename, note || null);
+          this.closeGeneric();
+          UI.toast('反馈已提交,管理员核实后将尽快补录影片', 'ok');
+        } catch (err) {
+          UI.toast(err.detail || '反馈提交失败', 'warn');
+        }
+      });
+    },
+
+    /* ================= 管理员页面 ================= */
+    async loadAdmin() {
+      const view = document.getElementById('view');
+      view.innerHTML = `
+        <section class="page admin-page">
+          <div class="page-head">
+            <h1 class="page-title">🛠 管理后台</h1>
+            <div class="page-sub">管理员登录后可上传电影、处理用户反馈</div>
+          </div>
+          <div id="adminBody"></div>
+        </section>`;
+      const body = document.getElementById('adminBody');
+      await this.renderAdminBody(body);
+    },
+
+    async renderAdminBody(body) {
+      const ApiAdmin = window.ApiAdmin;
+      const admin = Net.adminUser();
+
+      /* 未登录：登录面板 + 首次初始化 */
+      if (!Net.isAdmin() || !admin) {
+        body.innerHTML = `
+          <div class="admin-grid">
+            <div class="admin-card">
+              <h3 class="admin-card-title">管理员登录</h3>
+              <form id="adminLoginForm" class="g-form">
+                <label class="g-field"><span>管理员账号</span><input type="text" id="adUsername" placeholder="例如: admin"></label>
+                <label class="g-field"><span>密码</span><input type="password" id="adPassword" placeholder="请输入管理员密码"></label>
+                <div class="g-actions">
+                  <button type="submit" class="btn-primary">登录后台</button>
+                </div>
+              </form>
+            </div>
+            <div class="admin-card">
+              <h3 class="admin-card-title">首次使用 · 初始化管理员</h3>
+              <form id="adminInitForm" class="g-form">
+                <label class="g-field"><span>Bootstrap Token(见后端 .env 的 ADMIN_BOOTSTRAP_TOKEN)</span><input type="text" id="adBootstrap" placeholder="粘贴初始化令牌"></label>
+                <label class="g-field"><span>新管理员账号</span><input type="text" id="adNewName" placeholder="例如: admin"></label>
+                <label class="g-field"><span>密码(8位以上,含字母和数字)</span><input type="password" id="adNewPwd" placeholder="例如: Admin1234"></label>
+                <label class="g-field"><span>角色</span>
+                  <select id="adNewRole"><option value="admin">普通管理员</option><option value="superadmin" selected>超级管理员</option></select>
+                </label>
+                <div class="g-actions">
+                  <button type="submit" class="btn-primary">初始化管理员</button>
+                </div>
+              </form>
+            </div>
+          </div>`;
+
+        document.getElementById('adminLoginForm').addEventListener('submit', async e => {
+          e.preventDefault();
+          const username = document.getElementById('adUsername').value.trim();
+          const password = document.getElementById('adPassword').value;
+          if (!username || !password) { UI.toast('请输入账号和密码', 'warn'); return; }
+          try {
+            const res = await ApiAdmin.login(username, password);
+            const data = res.data || res;
+            Net.setAdminToken(data.access_token);
+            Net.setAdminUser({ adminid: data.adminid, username, role: data.role });
+            UI.toast('管理员登录成功', 'ok');
+            await this.renderAdminBody(body);
+          } catch (err) {
+            UI.toast(err.detail || '登录失败', 'warn');
+          }
+        });
+
+        document.getElementById('adminInitForm').addEventListener('submit', async e => {
+          e.preventDefault();
+          const bootstrap = document.getElementById('adBootstrap').value.trim();
+          const username = document.getElementById('adNewName').value.trim();
+          const password = document.getElementById('adNewPwd').value;
+          const role = document.getElementById('adNewRole').value;
+          if (!bootstrap) { UI.toast('请粘贴 Bootstrap Token(后端 .env 中的 ADMIN_BOOTSTRAP_TOKEN)', 'warn'); return; }
+          if (!username || !password) { UI.toast('请填写账号和密码', 'warn'); return; }
+          try {
+            const res = await ApiAdmin.bootstrapRegister(bootstrap, { username, password, role });
+            UI.toast('管理员创建成功,请使用新账号登录', 'ok');
+            document.getElementById('adUsername').value = username;
+            document.getElementById('adPassword').value = '';
+            const data = res.data || {};
+            if (data.username) {
+              const loginRes = await ApiAdmin.login(username, password);
+              const d2 = loginRes.data || loginRes;
+              Net.setAdminToken(d2.access_token);
+              Net.setAdminUser({ adminid: d2.adminid, username, role: d2.role });
+              await this.renderAdminBody(body);
+            }
+          } catch (err) {
+            UI.toast(err.detail || '初始化失败(请确认 Token 与后端 .env 一致)', 'warn');
+          }
+        });
+        return;
+      }
+
+      /* 已登录：上传电影 + 反馈处理 */
+      const cats = this.state.categories || [];
+      body.innerHTML = `
+        <div class="admin-topbar">
+          <span class="admin-who">当前管理员:<b>${UI.esc(admin.username)}</b>(${admin.role === 'superadmin' ? '超级管理员' : '管理员'})</span>
+          <button type="button" class="btn-ghost sm" id="adLogout">退出登录</button>
+        </div>
+        <div class="admin-grid">
+          <div class="admin-card">
+            <h3 class="admin-card-title">📤 上传电影</h3>
+            <form id="movieUploadForm" class="g-form">
+              <div class="g-two-col">
+                <label class="g-field"><span>电影 ID *(正整数,数据库主键)</span><input type="number" id="mvId" min="1" placeholder="例如: 185000"></label>
+                <label class="g-field"><span>电影名称 *</span><input type="text" id="mvName" maxlength="1000" placeholder="例如: The Wandering Earth (2019)"></label>
+              </div>
+              <div class="g-two-col">
+                <label class="g-field"><span>上映日期</span><input type="date" id="mvDate"></label>
+                <label class="g-field"><span>导演</span><input type="text" id="mvDirector" maxlength="1000"></label>
+              </div>
+              <label class="g-field"><span>主演(逗号分隔)</span><input type="text" id="mvActors" maxlength="1000"></label>
+              <label class="g-field"><span>海报图片 URL</span><input type="text" id="mvPicture" maxlength="1000" placeholder="http://image.tmdb.org/t/p/w185/xxx.jpg"></label>
+              <label class="g-field"><span>剧情简介</span><textarea id="mvDesc" rows="3" maxlength="1000"></textarea></label>
+              <label class="g-field"><span>类型(逗号分隔,如 Drama,Sci-Fi)</span><input type="text" id="mvTypes" maxlength="255" placeholder="Drama,Science Fiction"></label>
+              <label class="g-field"><span>关联分类(可多选)</span>
+                <div class="cat-check-list" id="mvCats"></div>
+              </label>
+              <div class="g-actions">
+                <button type="submit" class="btn-primary">上传电影</button>
+              </div>
+            </form>
+          </div>
+          <div class="admin-card">
+            <h3 class="admin-card-title">📮 用户反馈 <span class="admin-tab" id="fbTabPending" data-status="pending">待处理</span><span class="admin-tab" data-status="resolved">已处理</span></h3>
+            <div id="fbList"></div>
+          </div>
+        </div>`;
+
+      const catBox = document.getElementById('mvCats');
+      catBox.innerHTML = cats.map(c => `
+        <label class="cat-check"><input type="checkbox" value="${c.categoryid}">${UI.esc(this.catLabel(c))}</label>`).join('');
+
+      document.getElementById('adLogout').addEventListener('click', async () => {
+        try { await ApiAdmin.logout(); } catch (e) { /* noop */ }
+        Net.clearAdminSession();
+        UI.toast('已退出管理后台');
+        await this.renderAdminBody(body);
+      });
+
+      document.getElementById('movieUploadForm').addEventListener('submit', async e => {
+        e.preventDefault();
+        const movieid = Number(document.getElementById('mvId').value);
+        const moviename = document.getElementById('mvName').value.trim();
+        if (!movieid || movieid <= 0) { UI.toast('请填写正整数电影 ID', 'warn'); return; }
+        if (!moviename) { UI.toast('请填写电影名称', 'warn'); return; }
+        const category_ids = Array.from(catBox.querySelectorAll('input:checked')).map(x => Number(x.value));
+        const payload = {
+          movieid,
+          moviename,
+          releasetime: document.getElementById('mvDate').value || null,
+          director: document.getElementById('mvDirector').value.trim() || null,
+          leadactors: document.getElementById('mvActors').value.trim() || null,
+          picture: document.getElementById('mvPicture').value.trim() || null,
+          description: document.getElementById('mvDesc').value.trim() || null,
+          typelist: document.getElementById('mvTypes').value.trim() || null,
+          category_ids
+        };
+        try {
+          await ApiAdmin.createMovie(payload);
+          UI.toast('电影上传成功 🎬', 'ok');
+          document.getElementById('movieUploadForm').reset();
+        } catch (err) {
+          UI.toast(err.detail || '上传失败', 'warn');
+        }
+      });
+
+      /* 反馈列表 */
+      let fbStatus = 'pending';
+      const fbList = document.getElementById('fbList');
+      const loadFb = async () => {
+        fbList.innerHTML = '<div class="sk-line w80"></div><div class="sk-line w60"></div>'.repeat(2);
+        try {
+          const res = await ApiAdmin.feedbackList({ status: fbStatus, page: 1, page_size: 50 });
+          const items = (res.data && res.data.items) || [];
+          fbList.innerHTML = items.length ? items.map(f => `
+            <div class="fb-item">
+              <div class="fb-head">
+                <span class="fb-movie">🎬 ${UI.esc(f.moviename)}</span>
+                <span class="fb-status ${f.status === 'resolved' ? 'resolved' : ''}">${f.status === 'resolved' ? '已处理' : '待处理'}</span>
+              </div>
+              ${f.note ? `<div class="fb-note">${UI.esc(f.note)}</div>` : ''}
+              <div class="fb-meta">来自 <b>${UI.esc(f.username || '用户' + f.userid)}</b> · ${UI.esc(UI.fmtTime(f.created_at))}</div>
+              ${f.status === 'pending' ? `<button type="button" class="btn-primary sm" data-act="resolve" data-id="${f.feedbackid}">标记已处理</button>` : ''}
+            </div>`).join('')
+            : '<div class="rail-empty">暂无反馈</div>';
+          fbList.querySelectorAll('[data-act="resolve"]').forEach(b => b.addEventListener('click', async () => {
+            try {
+              await ApiAdmin.feedbackResolve(Number(b.dataset.id), 'resolved');
+              UI.toast('已标记为处理完成', 'ok');
+              loadFb();
+            } catch (err) {
+              UI.toast(err.detail || '操作失败', 'warn');
+            }
+          }));
+        } catch (err) {
+          fbList.innerHTML = `<div class="rail-empty">${UI.esc(err.detail || '反馈加载失败')}</div>`;
+        }
+      };
+      body.querySelectorAll('.admin-tab').forEach(t => t.addEventListener('click', () => {
+        body.querySelectorAll('.admin-tab').forEach(x => x.classList.toggle('active', x === t));
+        fbStatus = t.dataset.status;
+        loadFb();
+      }));
+      body.querySelector('#fbTabPending').classList.add('active');
+      await loadFb();
+    },
+
     /* ================= 登录 / 注册弹窗 ================= */
     openAuth(tab) {
       const modal = document.getElementById('authModal');
@@ -1789,6 +2553,7 @@
       document.querySelectorAll('.auth-tab').forEach(t => t.addEventListener('click', () => this.switchAuthTab(t.dataset.authtab)));
       document.getElementById('goRegister').addEventListener('click', () => this.switchAuthTab('register'));
       document.getElementById('goLogin').addEventListener('click', () => this.switchAuthTab('login'));
+      document.getElementById('goForgot').addEventListener('click', () => this.openForgotPassword());
 
       // 密码显隐
       document.querySelectorAll('[data-eye]').forEach(b => b.addEventListener('click', () => {
@@ -1811,9 +2576,12 @@
         try {
           const res = await Api.login(account, pwd);
           Net.setToken(res.access_token);
+          /* 后端签发 refresh_token：access 900 秒过期后前端自动续期 */
+          if (res.refresh_token) Net.setRefreshToken(res.refresh_token);
           Net.setCurrentUserId(res.userid);
           const meRes = await Api.me();
           Net.setCurrentUser(meRes.data);
+          document.getElementById('loginPwd').value = '';
           document.getElementById('authModal').hidden = true;
           this.renderTopbar();
           UI.toast('欢迎回来，' + meRes.data.username + '！', 'ok');
@@ -1894,23 +2662,53 @@
       this.openGeneric(`
         <h3 class="g-title">👤 我的资料</h3>
         <form id="profileForm" class="g-form">
+          <div class="pf-avatar-row">
+            <div class="pf-avatar-preview" id="pfAvatarPreview">${user.avatar ? `<img src="${UI.esc(user.avatar)}" onerror="UI.posterOnError(this,'头像')">` : '<span>暂无头像</span>'}</div>
+            <div class="pf-avatar-ctl">
+              <label class="btn-ghost sm pf-file-btn">
+                选择图片上传
+                <input type="file" id="pfAvatarFile" accept="image/*" hidden>
+              </label>
+              <div class="pf-avatar-tip">支持 jpg/png/gif/webp 等,最大 5MB;上传后自动保存为头像</div>
+            </div>
+          </div>
           <label class="g-field"><span>昵称</span><input type="text" id="pfUsername" value="${UI.esc(user.username)}"></label>
           <label class="g-field"><span>邮箱</span><input type="email" id="pfEmail" value="${UI.esc(user.email || '')}"></label>
           <label class="g-field"><span>手机号</span><input type="tel" id="pfPhone" value="${UI.esc(user.phone || '')}"></label>
-          <label class="g-field"><span>头像 URL</span><input type="text" id="pfAvatar" value="${UI.esc(user.avatar || '')}" placeholder="可留空，留空则使用昵称首字头像"></label>
           <div class="g-actions">
             <button type="button" class="btn-ghost" id="pfCancel">取消</button>
             <button type="submit" class="btn-primary">保存修改</button>
           </div>
         </form>`);
+      let avatarFile = null;
+      const fileInput = document.getElementById('pfAvatarFile');
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        const btn = document.querySelector('.pf-file-btn');
+        try {
+          const res = await Api.uploadAvatar(file);
+          const url = (res && res.data && res.data.avatar) || null;
+          if (url) {
+            avatarFile = null; // 已通过上传接口保存
+            const u = Object.assign({}, Net.currentUser(), { avatar: url });
+            Net.setCurrentUser(u);
+            this.renderTopbar();
+            const preview = document.getElementById('pfAvatarPreview');
+            preview.innerHTML = `<img src="${UI.esc(url)}" onerror="UI.posterOnError(this,'头像')">`;
+            UI.toast('头像上传成功', 'ok');
+          }
+        } catch (err) {
+          UI.toast(err.detail || '头像上传失败', 'warn');
+        }
+      });
       document.getElementById('pfCancel').addEventListener('click', () => this.closeGeneric());
       document.getElementById('profileForm').addEventListener('submit', async e => {
         e.preventDefault();
         const payload = {
           username: document.getElementById('pfUsername').value.trim(),
           email: document.getElementById('pfEmail').value.trim(),
-          phone: document.getElementById('pfPhone').value.trim(),
-          avatar: document.getElementById('pfAvatar').value.trim() || null
+          phone: document.getElementById('pfPhone').value.trim()
         };
         try {
           await Api.updateMe(payload);
@@ -1947,9 +2745,67 @@
         try {
           await Api.changePassword(oldP, newP);
           this.closeGeneric();
-          UI.toast('密码修改成功', 'ok');
+          /* 后端修改密码会使已签发令牌全部失效，需重新登录 */
+          Net.clearSession();
+          this.renderTopbar();
+          this.openAuth('login');
+          UI.toast('密码修改成功，请使用新密码重新登录', 'ok');
+          const v = this.state.view;
+          if (v && v.needsAuth) location.hash = '#/';
         } catch (err) {
           UI.toast(err.detail || '修改失败', 'warn');
+        }
+      });
+    },
+
+    /* ================= 忘记密码 ================= */
+    openForgotPassword() {
+      this.openGeneric(`
+        <h3 class="g-title">🔑 找回密码</h3>
+        <form id="forgotForm" class="g-form">
+          <label class="g-field"><span>注册邮箱</span><input type="email" id="fgEmail" placeholder="用于接收验证码"></label>
+          <div class="g-actions">
+            <button type="button" class="btn-ghost" id="fgCancel">取消</button>
+            <button type="button" class="btn-primary" id="fgSendBtn">发送验证码</button>
+          </div>
+          <label class="g-field" id="fgCodeField" hidden><span>邮箱验证码（6 位数字）</span><input type="text" id="fgCode" maxlength="6" placeholder="123456"></label>
+          <label class="g-field" id="fgPwdField" hidden><span>新密码</span><input type="password" id="fgNewPwd" placeholder="8 位以上，含字母和数字"></label>
+          <div class="g-actions" id="fgConfirmRow" hidden>
+            <button type="button" class="btn-ghost" id="fgCancel2">取消</button>
+            <button type="submit" class="btn-primary">确认重置密码</button>
+          </div>
+        </form>`);
+      document.getElementById('fgCancel').addEventListener('click', () => this.closeGeneric());
+      document.getElementById('fgCancel2').addEventListener('click', () => this.closeGeneric());
+      const form = document.getElementById('forgotForm');
+      document.getElementById('fgSendBtn').addEventListener('click', async () => {
+        const email = document.getElementById('fgEmail').value.trim();
+        if (!email) { UI.toast('请输入注册邮箱', 'warn'); return; }
+        try {
+          const r = await Api.forgotPasswordRequest(email);
+          UI.toast(r.msg || '验证码已发送，请查收邮箱', 'ok');
+          document.getElementById('fgCodeField').hidden = false;
+          document.getElementById('fgPwdField').hidden = false;
+          document.getElementById('fgConfirmRow').hidden = false;
+        } catch (err) {
+          UI.toast(err.detail || '发送失败', 'warn');
+        }
+      });
+      form.addEventListener('submit', async e => {
+        e.preventDefault();
+        const email = document.getElementById('fgEmail').value.trim();
+        const code = document.getElementById('fgCode').value.trim();
+        const newPwd = document.getElementById('fgNewPwd').value;
+        if (!code) { UI.toast('请输入验证码', 'warn'); return; }
+        if (!newPwd) { UI.toast('请输入新密码', 'warn'); return; }
+        try {
+          await Api.forgotPasswordConfirm(email, code, newPwd);
+          this.closeGeneric();
+          this.switchAuthTab('login');
+          document.getElementById('loginAccount').value = email;
+          UI.toast('密码重置成功，请使用新密码登录', 'ok');
+        } catch (err) {
+          UI.toast(err.detail || '重置失败', 'warn');
         }
       });
     },
@@ -1974,6 +2830,9 @@
       const zh = m ? (m.name_zh || m.moviename) : '电影 #' + movieid;
       pop.innerHTML = `
         <div class="qr-head">快速评分 · ${UI.esc(zh)}</div>
+        <div class="qr-chips">
+          ${[1, 2, 3, 4, 5].map(v => `<button type="button" class="qr-chip" data-v="${v}" title="${v} 分 · ${this.scoreWord(v)}">${v}★<i>${this.scoreWord(v)}</i></button>`).join('')}
+        </div>
         <div class="qr-stars"></div>
         <div class="qr-word"></div>
         <div class="qr-actions">
@@ -1981,12 +2840,20 @@
           <button type="button" class="btn-primary sm" data-act="submit">提交评分</button>
         </div>`;
       document.body.appendChild(pop);
-      let sel = 0;
-      const widget = this.buildStarsInput(0, v => {
+      let sel = null;
+      const widget = this.buildStarsInput(null, v => {
         sel = v;
         pop.querySelector('.qr-word').textContent = v ? v + '分 · ' + this.scoreWord(v) : '';
+        pop.querySelectorAll('.qr-chip').forEach(c => c.classList.toggle('active', Number(c.dataset.v) === v));
       }, true);
       pop.querySelector('.qr-stars').appendChild(widget);
+      pop.querySelectorAll('.qr-chip').forEach(c => c.addEventListener('click', () => {
+        const v = Number(c.dataset.v);
+        sel = sel === v ? null : v;
+        widget.setValue(sel);
+        pop.querySelector('.qr-word').textContent = sel ? sel + '分 · ' + this.scoreWord(sel) : '';
+        pop.querySelectorAll('.qr-chip').forEach(x => x.classList.toggle('active', Number(x.dataset.v) === sel));
+      }));
       const rect = anchorBtn.getBoundingClientRect();
       pop.style.left = Math.min(rect.left, window.innerWidth - 300) + 'px';
       pop.style.top = (rect.bottom + 8) + 'px';
@@ -1996,10 +2863,10 @@
         if (!act) return;
         if (act.dataset.act === 'cancel') { close(); return; }
         if (!this.requireAuth()) { close(); return; }
-        if (!sel) { UI.toast('请先点亮星星', 'warn'); return; }
+        if (sel === null) { UI.toast('请先选择评分', 'warn'); return; }
         try {
-          await Api.submitRatings([Number(movieid)], [sel]);
-          UI.toast('评分成功 🎉 已记入 personalratings', 'ok');
+          const ratingResult = await Api.submitRatings([Number(movieid)], [sel]);
+          UI.toast(Net.mode !== 'real' ? '评分已记入 personalratings' : ratingResult.recommendation_refresh_queued ? '评分已记入 personalratings，推荐正在后台刷新' : '评分已保存，推荐刷新任务未提交', 'ok');
         } catch (err) {
           UI.toast(err.detail || '评分失败', 'warn');
         }
@@ -2052,7 +2919,7 @@
       const lb = document.getElementById('lightbox');
       const img = document.getElementById('lightboxImg');
       lb.hidden = false;
-      img.src = src || '';
+      img.src = UI.imageUrl(src || '');
       img.onerror = () => { img.src = UI.fallbackSvg('海报预览'); };
     },
 

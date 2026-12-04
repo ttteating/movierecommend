@@ -98,6 +98,10 @@
 
   /* ---------- 图片降级 ---------- */
   UI.imgCache = {};
+  UI.imageUrl = function (src) {
+    if (typeof src !== 'string') return '';
+    return src.replace(/^http:\/\/image\.tmdb\.org\//i, 'https://image.tmdb.org/');
+  };
   UI.fallbackSvg = function (text) {
     const label = String(text || '电影').slice(0, 14);
     const svg =
@@ -129,17 +133,17 @@
     const cls = extraClass ? ' class="' + extraClass + '"' : '';
     const fb = UI.esc(UI.fallbackSvg(title));
     return `<img${cls} loading="lazy" decoding="async" alt="${UI.esc(title)}"` +
-      ` src="${UI.esc(src || '')}"` +
+      ` src="${UI.esc(UI.imageUrl(src || ''))}"` +
       ` onerror="UI.posterOnError(this,'${UI.esc(String(title || '').replace(/'/g, ''))}')">`;
   };
 
   /* ---------- 星级渲染 ---------- */
-  /* rating: 0-10 分制；返回 5 星 HTML（支持半星/四分之一填充） */
+  /* rating: 0-5 分制；返回 5 星 HTML（支持半星/四分之一填充） */
   UI.starsHtml = function (rating, opts) {
     opts = opts || {};
     const size = opts.size || 13;
-    const r = rating === null || rating === undefined ? 0 : Math.max(0, Math.min(10, Number(rating)));
-    const filled = r / 2; // 5 星制
+    const r = rating === null || rating === undefined ? 0 : Math.max(0, Math.min(5, Number(rating)));
+    const filled = r;
     let html = `<span class="stars" style="--star-size:${size}px" title="${UI.fmtRating(r)} 分">`;
     for (let i = 1; i <= 5; i++) {
       let pct = 0;
@@ -155,9 +159,9 @@
     return html;
   };
 
-  /* 5 星制（1-5）渲染 —— 用于影评 */
+  /* 5 星制（0-5）渲染。 */
   UI.stars5Html = function (n) {
-    return UI.starsHtml((Number(n) || 0) * 2);
+    return UI.starsHtml(Number(n) || 0);
   };
 
   /* ---------- Toast ---------- */
@@ -226,7 +230,7 @@
     if (!src) return '';
     if (typeof src !== 'string') return '';
     // 用更高分辨率替代 w185，作为巨幕背景
-    return src.replace('/w185/', '/w780/');
+    return UI.imageUrl(src).replace('/w185/', '/w780/');
   };
 
   /* 导出 */

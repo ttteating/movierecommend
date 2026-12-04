@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from tortoise import fields, models
+from tortoise.migrations.constraints import CheckConstraint
 
 
 class User(models.Model):
@@ -50,6 +51,9 @@ class MovieInfo(models.Model):
     picture = fields.CharField(max_length=1000, null=True)
     averating = fields.FloatField(null=True)
     numrating = fields.IntField(null=True)
+    web_averating = fields.FloatField(null=True)
+    web_numrating = fields.IntField(null=True)
+    site_averating = fields.FloatField(null=True)
     description = fields.CharField(max_length=1000, null=True)
     typelist = fields.CharField(max_length=255, null=True)
     updated_at = fields.DatetimeField(auto_now=True)
@@ -60,6 +64,7 @@ class MovieInfo(models.Model):
         indexes = (
             ("averating",),
             ("numrating",),
+            ("web_numrating",),
             ("releasetime",),
             ("deleted_at",),
         )
@@ -89,11 +94,12 @@ class MovieCategory(models.Model):
         source_field="categoryid",
         on_delete=fields.RESTRICT,
     )
+    deleted_at = fields.DatetimeField(null=True)
 
     class Meta:
         table = "moviecategory"
         unique_together = (("movie", "category"),)
-        indexes = (("category", "movie"),)
+        indexes = (("category", "movie"), ("deleted_at",))
 
 
 class PersonalRating(models.Model):
@@ -118,6 +124,10 @@ class PersonalRating(models.Model):
         table = "personalratings"
         unique_together = (("user", "movie"),)
         indexes = (("movie", "rating"), ("user", "rated_at"))
+        constraints = (CheckConstraint(
+            check="rating >= 1 AND rating <= 5",
+            name="chk_personalratings_rating",
+        ),)
 
 
 class TrainingDataset(models.Model):
@@ -288,6 +298,29 @@ class UserFavorite(models.Model):
         indexes = (
             ("user", "status", "deleted_at"),
             ("movie", "status", "deleted_at"),
+        )
+
+
+class MovieFeedback(models.Model):
+    """用户反馈:搜不到某部电影时向管理员提交补充信息。"""
+    feedbackid = fields.BigIntField(pk=True)
+    user = fields.ForeignKeyField(
+        "models.User",
+        related_name="feedbacks",
+        source_field="userid",
+        on_delete=fields.RESTRICT,
+    )
+    moviename = fields.CharField(max_length=500)
+    note = fields.CharField(max_length=1000, null=True)
+    status = fields.CharField(max_length=20, default="pending")
+    created_at = fields.DatetimeField(auto_now_add=True)
+    resolved_at = fields.DatetimeField(null=True)
+
+    class Meta:
+        table = "moviefeedback"
+        indexes = (
+            ("status", "created_at"),
+            ("user", "created_at"),
         )
 
 
