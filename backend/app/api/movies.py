@@ -10,6 +10,7 @@ from app import auth
 from app.models import AdminOperationLog, AdminUser, Category, MovieCategory, MovieInfo
 from app.redis_cache import cache_get, cache_set
 from app.schemas import CategoryCreate, CategoryUpdate, MovieCreate, MovieUpdate
+from app.rating_aggregation import enrich_rating_summaries
 
 
 router = APIRouter()
@@ -170,7 +171,7 @@ async def list_movies(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ):
-    cache_key = f"movies:list:{q or ''}:{category_id or 0}:{sort_by}:{order}:{page}:{page_size}"
+    cache_key = f"movies:list:v2:{q or ''}:{category_id or 0}:{sort_by}:{order}:{page}:{page_size}"
     cached = await cache_get(cache_key)
     if cached is not None:
         return cached
@@ -224,9 +225,12 @@ async def list_movies(
             "picture",
             "averating",
             "numrating",
+            "web_averating",
+            "web_numrating",
             "releasetime",
         )
     )
+    await enrich_rating_summaries(items)
     result = {
         "code": 200,
         "data": {
@@ -260,9 +264,12 @@ async def get_movie_detail(movieid: int):
         "picture": movie.picture,
         "averating": movie.averating,
         "numrating": movie.numrating,
+        "web_averating": movie.web_averating,
+        "web_numrating": movie.web_numrating,
         "description": movie.description,
         "typelist": movie.typelist,
     }
+    await enrich_rating_summaries([movie_data])
     category_ids = await MovieCategory.filter(movie_id=movieid, deleted_at=None).values_list("category_id", flat=True)
     movie_data["categories"] = await Category.filter(
         categoryid__in=category_ids,

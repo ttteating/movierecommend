@@ -1557,10 +1557,12 @@
         fetchFailed = true;
       }
 
-      let items = (bag && bag.items && bag.items.length) ? bag.items
+      const hasResult = !!(bag && Array.isArray(bag.items));
+      let items = hasResult ? bag.items
         : (cached && cached.items && cached.items.length) ? cached.items : [];
-      const usingCached = !(bag && bag.items && bag.items.length);
-      this.recRequestId = (bag && bag.request_id) || (cached && cached.request_id) || null;
+      const usingCached = !hasResult;
+      this.recRequestId = hasResult ? bag.request_id : (cached && cached.request_id) || null;
+      if (hasResult) this.saveRecCache(this.recRequestId, items);
 
       /* 没有任何结果：空状态 + 自动触发一次生成,无需手动点按钮 */
       if (!items.length) {
@@ -1681,8 +1683,8 @@
                 <div class="mc-sub">${UI.esc(it.moviename || '')}</div>
                 <div class="rec-match">${source} · 本列表排序分 ${fmtScore(score)}</div>
                 <div class="rec-card-actions">
-                  <button type="button" class="pa-btn primary" data-act="detail">查看详情</button>
-                  <button type="button" class="pa-btn" data-act="not">不感兴趣</button>
+                  <button type="button" class="pa-btn primary" data-act="detail" data-id="${it.movieid}">查看详情</button>
+                  <button type="button" class="pa-btn" data-act="not" data-id="${it.movieid}">不感兴趣</button>
                 </div>
               </article>`;
           }).join('')}
@@ -1706,13 +1708,28 @@
         this.trackRecEvent(b.dataset.id, 'click');
         location.hash = '#/movie/' + b.dataset.id;
       }));
-      body.querySelectorAll('[data-act="not"]').forEach(b => b.addEventListener('click', e => {
+      body.querySelectorAll('[data-act="not"]').forEach(b => b.addEventListener('click', async e => {
         e.stopPropagation();
+        if (b.disabled) return;
         const id = Number(b.dataset.id);
-        this.trackRecEvent(id, 'not_interested');
-        UI.toast('已记录“不感兴趣”反馈', 'ok');
-        const card = b.closest('.rec-card') || b.closest('.feat-slide');
-        if (card) card.style.display = 'none';
+        const requestId = this.recRequestId;
+        b.disabled = true;
+        try {
+          if (!requestId || !Number.isInteger(id) || id <= 0) {
+            throw new Error('推荐信息无效，请刷新后重试');
+          }
+          await Api.recommendEvent(requestId, id, 'not_interested');
+          const remaining = items.filter(it => Number(it.movieid) !== id);
+          items = remaining;
+          this.saveRecCache(requestId, remaining);
+          const card = b.closest('.rec-card') || b.closest('.feat-slide');
+          if (card) card.style.display = 'none';
+          UI.toast('已记录“不感兴趣”反馈', 'ok');
+        } catch (err) {
+          UI.toast('反馈保存失败，请重试', 'error');
+        } finally {
+          b.disabled = false;
+        }
       }));
       body.querySelectorAll('.rec-card').forEach(c => c.addEventListener('click', e => {
         if (e.target.closest('[data-act]')) return;
