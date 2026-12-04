@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import uuid
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +18,6 @@ import als_recommender as als
 
 
 WEIGHT_CONFIGS = {
-    "current_0.75_0.10_0.15": (0.75, 0.10, 0.15),
     "offline_only": (1.0, 0.0, 0.0),
     "popularity_only": (0.0, 1.0, 0.0),
     "profile_only": (0.0, 0.0, 1.0),
@@ -38,11 +38,14 @@ def load_project_env() -> None:
 def build_args(sample_users: int, seed: int) -> SimpleNamespace:
     return SimpleNamespace(
         input_snapshot=None, snapshot_path=None, no_snapshot=True,
+        split_mode="rated_at", train_cutoff=None, valid_cutoff=None,
         jdbc_partitions=1, jdbc_fetch_size=10000,
         seed=seed, rank=32, max_iter=8, reg_param=0.05,
         checkpoint_interval=-1, als_blocks=10, top_n=20,
         candidate_multiplier=5, fallback_pool=500, batch_id=uuid.uuid4().hex[:20],
         model_version="worker-weight-validation", selected_hybrid_weight=0.75,
+        click_boost=float(os.getenv("RECOMMENDATION_CLICK_BOOST", "0.10")),
+        feedback_lookback_days=int(os.getenv("RECOMMENDATION_FEEDBACK_LOOKBACK_DAYS", "90")),
         ranking_user_sample=sample_users, max_ranking_pairs=25000000,
         positive_threshold=4, shuffle_partitions=32,
     )
@@ -66,6 +69,16 @@ def run(sample_users: int, seed: int, output: Path) -> dict:
     load_project_env()
     als.configure_logging("INFO")
     args = build_args(sample_users, seed)
+    weight_configs = {
+        f"deployed_{float(os.getenv('RECOMMENDATION_OFFLINE_RANK_WEIGHT', '0.75')):g}_"
+        f"{float(os.getenv('RECOMMENDATION_POPULARITY_RANK_WEIGHT', '0.10')):g}_"
+        f"{float(os.getenv('RECOMMENDATION_PROFILE_RANK_WEIGHT', '0.15')):g}": (
+            float(os.getenv("RECOMMENDATION_OFFLINE_RANK_WEIGHT", "0.75")),
+            float(os.getenv("RECOMMENDATION_POPULARITY_RANK_WEIGHT", "0.10")),
+            float(os.getenv("RECOMMENDATION_PROFILE_RANK_WEIGHT", "0.15")),
+        ),
+        **WEIGHT_CONFIGS,
+    }
     os.environ["MYSQL_JDBC_URL"] = als.enforce_utc_jdbc_url(os.environ["MYSQL_JDBC_URL"])
     als.validate_jdbc_url(os.environ["MYSQL_JDBC_URL"])
 
@@ -84,9 +97,9 @@ def run(sample_users: int, seed: int, output: Path) -> dict:
         if quality["duplicate_user_movie_keys"]:
             raise ValueError("Duplicate (userid,movieid) rows make this validation nondeterministic")
 
-        train, valid, test, _, _, split_sizes = als.per_user_random_split(ratings, args)
+        train, valid, test, train_cutoff, valid_cutoff, split_sizes = als.temporal_split(raw, args)
         cached.extend([train, valid, test])
-        train_validation = train.unionByName(valid).cache()
+        train_validation = als.temporal_state_at(raw, valid_cutoff).cache()
         cached.append(train_validation)
 
         test_positives = test.filter(F.col("rating") >= args.positive_threshold)
@@ -110,24 +123,28 @@ def run(sample_users: int, seed: int, output: Path) -> dict:
         ).cache()
         cached.append(offline)
 
-        movie_features = als.jdbc_read(
-            spark,
-            "SELECT movieid AS movieId, typelist, averating, web_numrating AS numrating "
-            "FROM movieinfo WHERE deleted_at IS NULL",
-            args,
-        ).select(
-            F.col("movieId").cast("int"), "typelist",
-            F.col("averating").cast("double").alias("averating"),
-            F.col("numrating").cast("long").alias("numrating"),
-        ).cache()
+        movie_features = (active_movies.select("movieId").join(
+            als.jdbc_read(
+                spark,
+                "SELECT movieid AS movieId, typelist FROM movieinfo WHERE deleted_at IS NULL",
+                args,
+            ).select(F.col("movieId").cast("int"), "typelist"),
+            "movieId", "left",
+        ).join(train_validation.select("movieId").distinct(), "movieId", "inner").cache())
         cached.append(movie_features)
 
-        hot_order = Window.orderBy(F.desc_nulls_last("averating"),
-                                   F.desc_nulls_last("numrating"), F.asc("movieId"))
-        hot_pool = (movie_features.withColumn("hot_position", F.row_number().over(hot_order))
-                    .filter(F.col("hot_position") <= 100).select("movieId", "hot_position")
-                    .withColumn("popularity_score",
-                                F.lit(1.0) - (F.col("hot_position") - 1) / F.lit(99.0)))
+        train_movie_stats = (train_validation.groupBy("movieId").agg(
+            F.count("*").alias("rating_count"), F.avg("rating").alias("mean_rating"),
+        ).withColumn("hot_score", F.col("rating_count") * F.col("mean_rating"))
+            .join(active_movies.select("movieId"), "movieId", "inner"))
+        hot_order = Window.orderBy(F.desc("hot_score"), F.asc("movieId"))
+        hot_pool = (train_movie_stats.withColumn("hot_position", F.row_number().over(hot_order))
+                    .filter(F.col("hot_position") <= 100).select("movieId", "hot_position"))
+        hot_count = hot_pool.count()
+        hot_pool = hot_pool.withColumn(
+            "popularity_score",
+            F.lit(1.0) - (F.col("hot_position") - 1) / F.lit(max(hot_count - 1, 1)),
+        )
         seen = train_validation.select("userId", "movieId").distinct()
         hot_candidates = (sample.crossJoin(F.broadcast(hot_pool))
                           .join(seen, ["userId", "movieId"], "left_anti"))
@@ -155,9 +172,30 @@ def run(sample_users: int, seed: int, output: Path) -> dict:
         profile = (candidate_genres.join(genre_preferences, ["userId", "genre"], "inner")
                    .groupBy("userId", "movieId")
                    .agg(F.avg("genre_preference").alias("profile_score")))
+        feedback_events = als.jdbc_read(
+            spark,
+            "SELECT i.userid AS userId, i.movieid AS movieId, e.event_type AS event_type, "
+            "e.created_at AS event_at FROM recommendationevent e "
+            "JOIN recommendationitem i ON i.recommendationid=e.recommendationid "
+            "WHERE e.event_type IN ('click','not_interested')",
+            args,
+        ).select(
+            F.col("userId").cast("int"), F.col("movieId").cast("int"),
+            "event_type", F.col("event_at").cast("timestamp"),
+        ).filter(
+            (F.col("event_at") < F.lit(valid_cutoff))
+            & (F.col("event_at") >= F.lit(valid_cutoff - timedelta(days=args.feedback_lookback_days)))
+        ).join(sample, "userId", "inner")
+        feedback = (feedback_events.groupBy("userId", "movieId").agg(
+            F.max((F.col("event_type") == "click").cast("int")).alias("has_click"),
+            F.max((F.col("event_type") == "not_interested").cast("int")).alias("not_interested"),
+        ))
+        cached.append(feedback_events)
+        cached.append(feedback)
         offline_sizes = offline.groupBy("userId").agg(F.count("*").alias("offline_count"))
         scored = (candidates.join(offline_sizes, "userId", "left")
                   .join(profile, ["userId", "movieId"], "left")
+                  .join(feedback, ["userId", "movieId"], "left")
                   .withColumn("offline_score", F.when(
                       F.col("offline_position").isNotNull(),
                       F.lit(1.0) - (F.col("offline_position") - 1) /
@@ -167,9 +205,9 @@ def run(sample_users: int, seed: int, output: Path) -> dict:
         relevant = (test_positives.join(sample, "userId")
                     .select("userId", "movieId").distinct().cache())
         cached.append(relevant)
-        catalog = active_movies.select("movieId").distinct()
+        catalog = train_validation.select("movieId").distinct()
         metrics = {}
-        for name, (offline_weight, popularity_weight, profile_weight) in WEIGHT_CONFIGS.items():
+        for name, (offline_weight, popularity_weight, profile_weight) in weight_configs.items():
             active = []
             if offline_weight > 0:
                 active.append((offline_weight, "offline_score"))
@@ -182,8 +220,16 @@ def run(sample_users: int, seed: int, output: Path) -> dict:
             denominator = sum((F.when(F.col(column).isNotNull(), F.lit(weight))
                                .otherwise(F.lit(0.0)) for weight, column in active), F.lit(0.0))
             fallback_score = F.coalesce("popularity_score", "profile_score", "offline_score", F.lit(0.0))
-            ranked = (scored.withColumn("score", F.when(denominator > 0, numerator / denominator)
-                                        .otherwise(fallback_score))
+            base_score = F.when(denominator > 0, numerator / denominator).otherwise(fallback_score)
+            ranked = (scored.withColumn(
+                "score",
+                F.when(F.coalesce(F.col("not_interested"), F.lit(0)) == 1, F.lit(None).cast("double"))
+                .otherwise(F.least(
+                    F.lit(1.0), base_score + F.when(
+                        F.coalesce(F.col("has_click"), F.lit(0)) == 1, F.lit(args.click_boost),
+                    ).otherwise(F.lit(0.0)),
+                )),
+            ).filter(F.col("score").isNotNull())
                       .withColumn("position", F.row_number().over(
                           Window.partitionBy("userId").orderBy(F.desc("score"), F.asc("movieId"))))
                       .filter(F.col("position") <= args.top_n)
@@ -193,7 +239,7 @@ def run(sample_users: int, seed: int, output: Path) -> dict:
                 logging.getLogger("worker_weight_validation"), name,
             )
             result["candidate_policy"] = (
-                "per-user offline Top-20 union active MovieInfo popularity Top-100; "
+                "per-user offline Top-20 union point-in-time training popularity Top-100; "
                 "exclude train+validation-seen movies"
             )
             result["weights"] = {"offline": offline_weight, "popularity": popularity_weight,
@@ -202,17 +248,23 @@ def run(sample_users: int, seed: int, output: Path) -> dict:
 
         return {
             "evaluation": {
-                "source": "movierecommend_new.personalratings (read-only)",
-                "input_rows": quality["trainable_rows"], "split": "per_user_random",
+                "source": "movierecommend_new.personalratingevent (read-only)",
+                "input_rows": quality["rating_event_rows"], "split": "rated_at",
                 "seed": seed, "train_rows": split_sizes[0], "valid_rows": split_sizes[1],
                 "test_rows": split_sizes[2], "positive_threshold": args.positive_threshold,
+                "train_cutoff_utc": train_cutoff.isoformat(),
+                "valid_cutoff_utc": valid_cutoff.isoformat(),
                 "top_k": args.top_n, "sampled_warm_positive_users": sample_count,
-                "candidate_policy": "offline pipeline Top-20 union Worker MovieInfo top-100, exclude train+valid-seen",
+                "candidate_policy": "offline pipeline Top-20 union point-in-time training popularity Top-100; exclude pre-test-seen",
                 "als": {"rank": args.rank, "max_iter": args.max_iter,
                         "reg_param": args.reg_param, "implicit_prefs": False},
                 "profile_source": "typelist joined to train+validation ratings",
-                "popularity_source": "active MovieInfo averating/numrating (same serving source)",
-                "note": "MovieInfo popularity fields may include ratings outside personalratings; interpret as serving-feature evaluation, not a pure interaction-only backtest.",
+                "feedback_source": (
+                    f"recommendation events before validation cutoff; "
+                    f"{args.feedback_lookback_days}-day lookback"
+                ),
+                "popularity_source": "rating events visible at the validation cutoff",
+                "rating_history_semantics": "append-only rating events; legacy scores begin at migration time",
             },
             "weight_results": metrics,
         }

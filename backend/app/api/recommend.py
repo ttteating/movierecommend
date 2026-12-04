@@ -4,11 +4,11 @@ import os
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from tortoise.expressions import Q
+from tortoise import connections
 
 from app.auth import get_current_user
 from app.celery_app import celery_app
-from app.models import MovieCategory, MovieInfo, RecommendationEvent, RecommendationItem, User
+from app.models import Category, MovieCategory, MovieInfo, RecommendationEvent, RecommendationItem, User
 from app.redis_cache import cache_delete, cache_get, cache_set, cache_set_checked
 
 router = APIRouter()
@@ -73,7 +73,7 @@ async def _recommendation_result(user_id: int):
     rows = await RecommendationItem.filter(
         request_id=latest.request_id, user_id=user_id,
     ).order_by("position").values(
-        "movie_id", "position", "prediction_score", "algorithm_version",
+        "movie_id", "position", "prediction_score", "algorithm_version", "recommendation_source",
     )
     movie_rows = await MovieInfo.filter(
         movieid__in=[row["movie_id"] for row in rows], deleted_at=None,
@@ -91,11 +91,14 @@ async def _recommendation_result(user_id: int):
                 else None
             ),
             "recommendation_source": (
-                "popular_fallback"
-                if "popular-fallback" in str(row["algorithm_version"] or "")
-                else "als_rerank"
-                if str(row["algorithm_version"] or "").startswith("als-personalized-rerank-v1")
-                else "legacy"
+                "als_rerank" if row["recommendation_source"] == "als_hybrid"
+                else row["recommendation_source"]
+                or ("popular_fallback" if "popular-fallback" in str(row["algorithm_version"] or "") else None)
+                or (
+                    "als_rerank"
+                    if str(row["algorithm_version"] or "").startswith("als-personalized-rerank-v1")
+                    else "legacy"
+                )
             ),
         }
         for row in rows if row["movie_id"] in movie_map
@@ -122,17 +125,24 @@ async def get_similar_movies(movieid: int, limit: int = Query(10, ge=1, le=50)):
     movie = await MovieInfo.get_or_none(movieid=movieid, deleted_at=None)
     if movie is None:
         raise HTTPException(status_code=404, detail="电影不存在或已删除")
-    source_categories = set(await MovieCategory.filter(movie_id=movieid, deleted_at=None).values_list("category_id", flat=True))
+    source_categories = set(await MovieCategory.filter(
+        movie_id=movieid, deleted_at=None,
+    ).values_list("category_id", flat=True))
+    source_categories.intersection_update(await Category.filter(
+        categoryid__in=source_categories, deleted_at=None,
+    ).values_list("categoryid", flat=True))
     if source_categories:
         candidate_ids = await (
-            MovieCategory.filter(category_id__in=source_categories, deleted_at=None)
+            MovieCategory.filter(category_id__in=source_categories, deleted_at=None,
+                                 category__deleted_at=None, movie__deleted_at=None)
             .exclude(movie_id=movieid)
             .order_by("movie_id")
             .distinct()
-            .limit(5000)
             .values_list("movie_id", flat=True)
         )
-        candidate_categories = await MovieCategory.filter(movie_id__in=candidate_ids, deleted_at=None).values(
+        candidate_categories = await MovieCategory.filter(
+            movie_id__in=candidate_ids, deleted_at=None, category__deleted_at=None,
+        ).values(
             "movie_id", "category_id",
         )
         category_map: dict[int, set[int]] = {}
@@ -149,26 +159,20 @@ async def get_similar_movies(movieid: int, limit: int = Query(10, ge=1, le=50)):
         tokens = sorted(source_set)
         if not tokens:
             return {"code": 200, "data": []}
-        type_query = Q(typelist__icontains=tokens[0])
-        for token in tokens[1:]:
-            type_query |= Q(typelist__icontains=token)
-        fallback_ids = await (
-            MovieInfo.filter(deleted_at=None)
-            .exclude(movieid=movieid)
-            .filter(type_query)
-            .order_by("movieid")
-            .limit(5000)
-            .values_list("movieid", flat=True)
-        )
         similarity_sets = {
             row["movieid"]: {
                 value.strip().casefold()
                 for value in str(row["typelist"] or "").split(",")
                 if value.strip()
             }
-            for row in await MovieInfo.filter(movieid__in=fallback_ids, deleted_at=None).values(
+            for row in await MovieInfo.filter(deleted_at=None).exclude(movieid=movieid).values(
                 "movieid", "typelist",
             )
+            if source_set.intersection({
+                value.strip().casefold()
+                for value in str(row["typelist"] or "").split(",")
+                if value.strip()
+            })
         }
 
     candidate_ids = list(similarity_sets)
@@ -211,4 +215,19 @@ async def record_event(data: RecommendEvent, current_user: User = Depends(get_cu
     if item is None or not await MovieInfo.filter(movieid=data.movieid, deleted_at=None).exists():
         raise HTTPException(status_code=404, detail="找不到当前用户的有效推荐记录")
     await RecommendationEvent.create(recommendation_id=item.recommendationid, event_type=data.event_type)
-    return {"code": 200, "msg": "事件已记录"}
+    response = {"code": 200, "msg": "事件已记录", "recommendation_refresh_queued": False}
+    if data.event_type in {"click", "not_interested"}:
+        await cache_delete(f"recommendation:{current_user.userid}:latest")
+        refresh_request_id = uuid4().hex
+        try:
+            celery_app.send_task(
+                "recommendation.refresh_user",
+                args=[current_user.userid, refresh_request_id],
+            )
+            response.update({
+                "recommendation_refresh_queued": True,
+                "recommendation_request_id": refresh_request_id,
+            })
+        except Exception:
+            response["recommendation_refresh_queued"] = False
+    return response

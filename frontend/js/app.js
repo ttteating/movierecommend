@@ -1701,22 +1701,34 @@
       document.getElementById('featNext').addEventListener('click', () => featGo(fi + 1));
 
       /* 事件与交互 */
-      body.querySelectorAll('[data-act="detail"]').forEach(b => b.addEventListener('click', e => {
+      body.querySelectorAll('[data-act="detail"]').forEach(b => b.addEventListener('click', async e => {
         e.stopPropagation();
-        this.trackRecEvent(b.dataset.id, 'click');
+        await this.trackRecEvent(b.dataset.id, 'click');
         location.hash = '#/movie/' + b.dataset.id;
       }));
       body.querySelectorAll('[data-act="not"]').forEach(b => b.addEventListener('click', e => {
         e.stopPropagation();
         const id = Number(b.dataset.id);
-        this.trackRecEvent(id, 'not_interested');
-        UI.toast('已记录“不感兴趣”反馈', 'ok');
         const card = b.closest('.rec-card') || b.closest('.feat-slide');
         if (card) card.style.display = 'none';
+        this.trackRecEvent(id, 'not_interested').then(async refreshId => {
+          if (!refreshId) return;
+          const current = await Api.recommendResult().catch(() => null);
+          const newer = await this.waitForRecommendationRequest(refreshId, current);
+          if (!newer || newer.request_id !== refreshId || !newer.items || !newer.items.length) return;
+          sessionStorage.removeItem('recommendation_refresh_request_id');
+          const enriched = await this.enrichRecItems(newer.items);
+          this.recRequestId = newer.request_id;
+          this.saveRecCache(newer.request_id, enriched);
+          if (document.getElementById('recBody') === body) {
+            this.renderRecommendResult(body, enriched);
+          }
+        });
+        UI.toast('已记录“不感兴趣”反馈', 'ok');
       }));
-      body.querySelectorAll('.rec-card').forEach(c => c.addEventListener('click', e => {
+      body.querySelectorAll('.rec-card').forEach(c => c.addEventListener('click', async e => {
         if (e.target.closest('[data-act]')) return;
-        this.trackRecEvent(c.dataset.id, 'click');
+        await this.trackRecEvent(c.dataset.id, 'click');
         location.hash = '#/movie/' + c.dataset.id;
       }));
 
@@ -1749,8 +1761,16 @@
     },
 
     trackRecEvent(movieid, type) {
-      if (!this.recRequestId) return;
-      Api.recommendEvent(this.recRequestId, Number(movieid), type).catch(() => { /* 静默失败 */ });
+      if (!this.recRequestId) return Promise.resolve(null);
+      return Api.recommendEvent(this.recRequestId, Number(movieid), type)
+        .then(result => {
+          if (!result || !result.recommendation_request_id) return null;
+          sessionStorage.setItem(
+            'recommendation_refresh_request_id', result.recommendation_request_id,
+          );
+          return result.recommendation_request_id;
+        })
+        .catch(() => null);
     },
 
     /* Spark 三步加载动效 + 生成推荐 */

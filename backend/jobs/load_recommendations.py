@@ -21,6 +21,7 @@ TOKEN_RE = re.compile(r"^[A-Za-z0-9]{1,32}$")
 REQUIRED_COLUMNS = {
     "request_id", "userid", "movieid", "position", "movie_rating_snapshot",
     "prediction_score", "algorithm_version", "generated_at",
+    "recommendation_source",
 }
 LOG = logging.getLogger("recommendation_loader")
 
@@ -69,6 +70,8 @@ def validate_file(spark, path: str, batch_id: str, top_n: int):
         | (F.col("movie_rating_snapshot") > 999.9)
         | F.isnan(F.col("movie_rating_snapshot").cast("double"))
         | F.col("algorithm_version").isNull()
+        | F.col("recommendation_source").isNull()
+        | (~F.col("recommendation_source").isin("als_hybrid", "popular_fallback"))
         | F.col("generated_at").isNull()
         | (F.length("algorithm_version") > 100)
     )
@@ -121,8 +124,8 @@ def publish(frame, connection, batch_id: str, batch_size: int) -> tuple[int, str
     insert_sql = """
       INSERT INTO recommendationitem
         (request_id, userid, movieid, position, movie_rating_snapshot,
-         prediction_score, algorithm_version, generated_at)
-      VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+         prediction_score, algorithm_version, recommendation_source, generated_at)
+      VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
     """
     try:
         with connection.cursor() as cursor:
@@ -162,7 +165,10 @@ def publish(frame, connection, batch_id: str, batch_size: int) -> tuple[int, str
                 pending.append((
                     row.request_id, int(row.userid), int(row.movieid), int(row.position),
                     row.movie_rating_snapshot, row.prediction_score,
-                    row.algorithm_version, row.generated_at,
+                    row.algorithm_version,
+                    "als_rerank" if row.recommendation_source == "als_hybrid"
+                    else row.recommendation_source,
+                    row.generated_at,
                 ))
                 if len(pending) >= batch_size:
                     cursor.executemany(insert_sql, pending)

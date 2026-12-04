@@ -70,13 +70,13 @@ Push-Location backend
 
 ## 请求与一致性
 
-推荐任务读取当前用户评分和离线用户文件，排除已评分/软删除电影。Worker 将离线候选原顺序转换为离线排名分，联合热门榜排名和用户评分的电影类型偏好计算列表排序分。默认权重为离线排名 0.75、热门 0.10、类型偏好 0.15，可由 `RECOMMENDATION_OFFLINE_RANK_WEIGHT`、`RECOMMENDATION_POPULARITY_RANK_WEIGHT` 和 `RECOMMENDATION_PROFILE_RANK_WEIGHT` 调整；离线候选次序已经包含 ALS/热门混合信号，因此在线热门权重较低，避免重复过度加权。缺少某个信号时对可用信号重新归一化。候选不足或没有离线 ALS 用户文件时由热门榜补位。排序分范围为 0–1，仅用于同一用户列表内排序。
+推荐任务读取当前用户评分和离线用户文件，排除已评分/软删除电影。Worker 从同一发布批次读取用户 Top-20 候选和站内评分热门 Top-100，再按候选名次、热门名次和用户类型偏好计算列表排序分。默认权重为离线排名 0.75、热门 0.10、类型偏好 0.15，可由 `RECOMMENDATION_OFFLINE_RANK_WEIGHT`、`RECOMMENDATION_POPULARITY_RANK_WEIGHT` 和 `RECOMMENDATION_PROFILE_RANK_WEIGHT` 调整。缺少某个信号时对可用信号重新归一化。排序分范围为 0–1，仅用于同一用户列表内排序。
 
 Worker 先在 MySQL 单事务内写推荐条目，commit 后用单条 Redis JSON `SET EX` 更新 `recommendation:<userid>:latest`。缓存失败不撤销 MySQL，API 原有 Redis miss → MySQL 回源 → Redis 回填路径保持有效。
 
 Celery 重试使用同一 request_id。已有 request_id 时 Worker 从只读连接复用已提交结果；`UQ(request_id,movieid)` 是并发重试的最终防护。新增推荐记录仅写 `recommendationitem`，不写业务评分、用户或电影表。
 
-评分 API 仅在评分事务提交后投递 `recommendation.refresh_user`。此任务使用新的 request_id，复用最新离线 ALS 用户候选文件，并读取刚提交的评分更新类型偏好后重排。它不运行 Spark，不更新 ALS 用户/电影因子；新因子要等下一次离线 ALS 作业。队列投递失败不会撤销评分，API 响应将 `recommendation_refresh_queued` 置为 false。前端打开推荐页时，最多轮询 15 秒等待该 request_id 的新结果。
+评分 API 仅在评分事务提交后投递 `recommendation.refresh_user`。点击和“不感兴趣”反馈也会投递刷新，复用最新离线候选并读取最新类型偏好及反馈。任务不运行 Spark、不更新 ALS 因子；新因子要等下一轮离线训练。队列投递失败不会撤销已提交的评分或事件。
 
 在线重排会改变离线列表顺序。须使用固定快照、固定正例阈值和相同候选集，对照 ALS、热门和混合方案的 Precision@20、Recall@20、NDCG@20、覆盖率及类别多样性。当前权重是演示初始值，不代表排序提升已通过离线验证。
 

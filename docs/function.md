@@ -60,7 +60,7 @@
 
 ## 数据分析模块
 
-推荐算法使用 Spark MLlib 显式 ALS：训练源仅为 `personalratings(userid,movieid,rating,rated_at)`，评分范围 1–5；过滤软删除用户和电影，不按用户启用状态过滤，也不使用 `userfavorite`。离线作业负责训练、验证/测试评估、选取混合权重并发布共享 JSONL 候选。Celery Worker 根据离线候选、当前评分产生的类型偏好、近期点击/不感兴趣事件和热门榜重排最多 20 部电影，写入 `recommendationitem`，随后更新 Redis。用户提交评分后，评分事务成功才异步投递单用户刷新任务；API 请求本身不启动 Spark。
+推荐算法使用 Spark MLlib 显式 ALS：当前评分在 `personalratings`，评分变更追加到 `personalratingevent`；评分范围 1–5。前向评估从事件时间重建评分状态。离线作业保存训练快照、模型、参数和指标并发布候选及热门榜。Celery Worker 根据同批次候选、当前类型偏好和近期反馈重排最多 20 部电影，写入 `recommendationitem`，随后更新 Redis。用户评分、点击或“不感兴趣”事件提交后会异步刷新个人推荐，API 请求本身不启动 Spark。
 
 ALS 参数和评估口径见 `docs/als-recommendation.md`。Worker 的在线排序权重可通过 `RECOMMENDATION_OFFLINE_RANK_WEIGHT`、`RECOMMENDATION_POPULARITY_RANK_WEIGHT`、`RECOMMENDATION_PROFILE_RANK_WEIGHT` 配置，默认分别为 0.75、0.10、0.15；离线候选次序本身已含 ALS/热门混合信号，因此在线热门权重较低以减少重复计入。权重是初始实验值，须通过固定快照的 Top-K 实验验证后才能作为效果结论。评分触发的刷新复用当前离线 JSONL 候选，不会立即重训 ALS 或更新用户因子；新增评分会影响已评分过滤、类型偏好重排和后续离线训练。
 

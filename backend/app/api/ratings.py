@@ -7,7 +7,7 @@ from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 from app.auth import get_current_user
 from app.celery_app import celery_app
-from app.models import MovieInfo, PersonalRating, User
+from app.models import MovieInfo, PersonalRating, PersonalRatingEvent, User
 from app.rating_aggregation import blend_movie_rating
 from app.redis_cache import cache_delete, cache_delete_pattern
 from app.schemas import RatingSubmit
@@ -135,8 +135,16 @@ async def submit_ratings(
             )
             existing_by_movie = {item.movie_id: item for item in existing}
             to_create = []
+            rating_events = []
 
             for movie_id, score in zip(data.movieids, data.ratings):
+                rating_events.append(PersonalRatingEvent(
+                    user_id=current_user.userid,
+                    movie_id=movie_id,
+                    rating=score,
+                    event_type="set",
+                    recorded_at=now_utc,
+                ))
                 rating = existing_by_movie.get(movie_id)
                 if rating is None:
                     to_create.append(
@@ -161,6 +169,7 @@ async def submit_ratings(
                 )
             if to_create:
                 await UserRating.bulk_create(to_create, using_db=connection)
+            await PersonalRatingEvent.bulk_create(rating_events, using_db=connection)
 
             # One grouped query calculates all changed movie aggregates, then
             # one bulk update writes the denormalized movie statistics.
