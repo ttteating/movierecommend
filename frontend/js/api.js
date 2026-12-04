@@ -398,6 +398,12 @@
       );
     },
     recommendEvent: function (requestId, movieid, eventType) {
+      movieid = Number(movieid);
+      if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 64 ||
+          !Number.isSafeInteger(movieid) || movieid <= 0 ||
+          !['impression', 'click', 'not_interested'].includes(eventType)) {
+        return Promise.reject(new Error('推荐事件参数无效，请刷新推荐列表后重试'));
+      }
       const payload = { request_id: requestId, movieid, event_type: eventType };
       return this.call(() => Net.post('/api/recommend/event', payload), () => window.MockSvc.recommendEvent(payload));
     },

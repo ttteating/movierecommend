@@ -43,10 +43,11 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(recommend, "cache_get", new_callable=AsyncMock, return_value=cached),
             patch.object(recommend.RecommendationEvent, "filter") as events,
+            patch.object(recommend, "_fill_recommendation_slots", new_callable=AsyncMock, side_effect=lambda user, request, items, hidden: items),
         ):
             events.return_value.values_list = AsyncMock(return_value=[42])
             result = await recommend._recommendation_result(7)
-            self.assertEqual(result["items"], [{"movieid": 43}])
+            self.assertEqual(result["items"], [{"movieid": 43, "position": 1}])
             self.assertEqual(cached["items"], [{"movieid": 42}, {"movieid": 43}])
             self.assertEqual(events.call_args.kwargs["recommendation__user_id"], 7)
 
@@ -57,6 +58,7 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
             patch.object(recommend.RecommendationItem, "filter") as records,
             patch.object(recommend.MovieInfo, "filter") as movies,
             patch.object(recommend.RecommendationEvent, "filter") as events,
+            patch.object(recommend, "_fill_recommendation_slots", new_callable=AsyncMock, side_effect=lambda user, request, items, hidden: items),
         ):
             records.return_value.order_by.return_value.first = AsyncMock(
                 return_value=SimpleNamespace(request_id="batch"),
