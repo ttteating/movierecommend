@@ -1619,6 +1619,7 @@
     },
 
     renderRecommendResult(body, items) {
+      const renderedRequestId = this.recRequestId;
       const fmtScore = v => (v === null || v === undefined || isNaN(Number(v)) ? '—' : Number(v).toFixed(3));
       const top3 = items.slice(0, 3);
       const rest = items.slice(3);
@@ -1712,7 +1713,7 @@
         e.stopPropagation();
         if (b.disabled) return;
         const id = Number(b.dataset.id);
-        const requestId = this.recRequestId;
+        const requestId = renderedRequestId;
         b.disabled = true;
         try {
           if (!requestId || !Number.isInteger(id) || id <= 0) {
@@ -1720,13 +1721,26 @@
           }
           await Api.recommendEvent(requestId, id, 'not_interested');
           const remaining = items.filter(it => Number(it.movieid) !== id);
-          items = remaining;
-          this.saveRecCache(requestId, remaining);
-          const card = b.closest('.rec-card') || b.closest('.feat-slide');
-          if (card) card.style.display = 'none';
+          items = remaining.map((item, index) => ({ ...item, position: index + 1 }));
+          this.saveRecCache(requestId, items);
+          body.querySelectorAll('.rec-card, .feat-slide').forEach(card => {
+            if (Number(card.dataset.id) === id) card.style.display = 'none';
+          });
+          try {
+            const updated = await Api.recommendResult();
+            const enriched = await this.enrichRecItems(updated.items || []);
+            this.saveRecCache(updated.request_id, enriched);
+            if (document.getElementById('recBody') === body) {
+              this.recRequestId = updated.request_id;
+              this.renderRecommendResult(body, enriched);
+            }
+          } catch (refreshError) {
+            if (document.getElementById('recBody') === body) this.renderRecommendResult(body, items);
+            UI.toast('反馈已保存，补位暂未完成，请刷新重试', 'warn');
+          }
           UI.toast('已记录“不感兴趣”反馈', 'ok');
         } catch (err) {
-          UI.toast('反馈保存失败，请重试', 'error');
+          UI.toast(typeof err.detail === 'string' ? err.detail : (err.message || '反馈保存失败，请重试'), 'error');
         } finally {
           b.disabled = false;
         }
