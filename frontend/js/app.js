@@ -19,6 +19,7 @@
       search: { q: '', page: 1, sort: 'rating', order: 'desc' },
       topPage: 1,           // 全部影片分页
       heroTimer: null,
+      recommendationRefresh: null,
       cleanup: []           // 视图清理函数
     },
 
@@ -1563,9 +1564,21 @@
       const usingCached = !hasResult;
       this.recRequestId = hasResult ? bag.request_id : (cached && cached.request_id) || null;
       if (hasResult) this.saveRecCache(this.recRequestId, items);
+      const pendingRefreshIdForEmptyState = Net.mode === 'real'
+        ? sessionStorage.getItem('recommendation_refresh_request_id') : null;
 
       /* 没有任何结果：空状态 + 自动触发一次生成,无需手动点按钮 */
       if (!items.length) {
+        if (pendingRefreshIdForEmptyState) {
+          body.innerHTML = `
+            <div class="state-box rec-empty">
+              <div class="state-ico">...</div>
+              <div class="state-title">正在更新推荐</div>
+              <div class="state-sub">评分已保存，正在为你准备新的推荐列表</div>
+            </div>`;
+          this.watchRecommendationRefresh(pendingRefreshIdForEmptyState, bag);
+          return;
+        }
         body.innerHTML = `
           <div class="state-box rec-empty">
             <div class="state-ico">🎯</div>
@@ -1582,7 +1595,9 @@
       }
 
       /* 真实模式：补拉海报/简介详情 */
+      const renderedRequestId = this.recRequestId;
       items = await this.enrichRecItems(items);
+      if (this.recRequestId !== renderedRequestId) return;
       this.saveRecCache(this.recRequestId, items);
       this.renderRecommendResult(body, items);
       if (usingCached) {
@@ -1592,7 +1607,11 @@
       /* 评分触发的后台刷新：不阻塞渲染,完成后自动更新视图 */
       const pendingRefreshId = Net.mode === 'real'
         ? sessionStorage.getItem('recommendation_refresh_request_id') : null;
-      if (pendingRefreshId && this.recRequestId !== pendingRefreshId) {
+      if (pendingRefreshId && this.recRequestId === pendingRefreshId) {
+        sessionStorage.removeItem('recommendation_refresh_request_id');
+      } else if (pendingRefreshId && this.recRequestId !== pendingRefreshId
+        && !(this.state.recommendationRefresh
+          && this.state.recommendationRefresh.requestId === pendingRefreshId)) {
         this.waitForRecommendationRequest(pendingRefreshId, bag).then(async newer => {
           if (newer && newer.items && newer.items.length && newer.request_id === pendingRefreshId) {
             sessionStorage.removeItem('recommendation_refresh_request_id');
@@ -1608,10 +1627,44 @@
       }
     },
 
-    async waitForRecommendationRequest(requestId, initialResult, timeoutMs = 15000) {
+    watchRecommendationRefresh(requestId, initialResult) {
+      if (Net.mode !== 'real' || !requestId) return Promise.resolve(null);
+      const active = this.state.recommendationRefresh;
+      if (active && active.requestId === requestId) return active.promise;
+
+      const refresh = { requestId, promise: null };
+      this.state.recommendationRefresh = refresh;
+      const isCurrent = () => this.state.recommendationRefresh === refresh
+        && sessionStorage.getItem('recommendation_refresh_request_id') === requestId;
+      refresh.promise = this.waitForRecommendationRequest(
+        requestId, initialResult, 60000, isCurrent
+      ).then(async result => {
+        if (!result || result.request_id !== requestId || !isCurrent()) return null;
+        const items = await this.enrichRecItems(result.items || []);
+        if (!isCurrent()) return null;
+
+        this.recRequestId = requestId;
+        this.saveRecCache(requestId, items);
+        const body = document.getElementById('recBody');
+        if (this.state.view && this.state.view.name === 'recommend' && body) {
+          sessionStorage.removeItem('recommendation_refresh_request_id');
+          this.renderRecommendResult(body, items);
+          UI.toast('推荐列表已更新', 'ok');
+        }
+        return result;
+      }).catch(() => null).finally(() => {
+        if (this.state.recommendationRefresh === refresh) {
+          this.state.recommendationRefresh = null;
+        }
+      });
+      return refresh.promise;
+    },
+
+    async waitForRecommendationRequest(requestId, initialResult, timeoutMs = 15000, shouldContinue = () => true) {
       let result = initialResult;
       const deadline = Date.now() + timeoutMs;
-      while ((!result || result.request_id !== requestId) && Date.now() < deadline) {
+      while ((!result || result.request_id !== requestId)
+        && Date.now() < deadline && shouldContinue()) {
         await new Promise(resolve => setTimeout(resolve, 1000));
         try { result = await Api.recommendResult(); } catch (e) { /* Keep the last readable result. */ }
       }

@@ -332,7 +332,11 @@
       return this.call(() => Net.post('/api/ratings/submit', { movieids, ratings }), () => window.MockSvc.submitRatings(movieids, ratings))
         .then(result => {
           if (Net.mode === 'real' && result && result.recommendation_request_id) {
-            sessionStorage.setItem('recommendation_refresh_request_id', result.recommendation_request_id);
+            const requestId = result.recommendation_request_id;
+            sessionStorage.setItem('recommendation_refresh_request_id', requestId);
+            if (window.App && typeof window.App.watchRecommendationRefresh === 'function') {
+              window.App.watchRecommendationRefresh(requestId);
+            }
           }
           return result;
         });
