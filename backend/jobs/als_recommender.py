@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
 import os
+import platform
 import re
 import tempfile
 import sys
@@ -103,6 +105,11 @@ def extract_database_snapshot(spark: SparkSession, args) -> tuple[DataFrame, Dat
     if args.input_snapshot:
         root = args.input_snapshot.rstrip("/\\")
         ratings = spark.read.parquet(root + "/ratings").cache()
+        event_path = Path(root) / "rating_events"
+        if not event_path.exists() and args.split_mode == "rated_at":
+            raise ValueError("Forward-time evaluation requires a snapshot containing rating_events")
+        rating_events = (spark.read.parquet(str(event_path)).cache()
+                         if event_path.exists() else ratings)
         active_users = spark.read.parquet(root + "/active_users").cache()
         active_movies = spark.read.parquet(root + "/active_movies").cache()
         category_map = spark.read.parquet(root + "/movie_categories").cache()
@@ -113,18 +120,20 @@ def extract_database_snapshot(spark: SparkSession, args) -> tuple[DataFrame, Dat
             quality = json.load(stream)
         if quality["duplicate_user_movie_keys"] or quality["invalid_rating"]:
             raise ValueError("Input Parquet snapshot violates rating uniqueness/range invariants")
-        return ratings, ratings, active_users, active_movies, category_map, quality
+        return rating_events, ratings, active_users, active_movies, category_map, quality
 
-    # One LEFT JOIN extract lets the job count orphan/deleted rows explicitly.
+    # Rating events are append-only. The latest event at a point in time
+    # reconstructs the rating state without exposing later edits.
     ratings_sql = """
-      SELECT pr.ratingid, pr.userid, pr.movieid, pr.rating, pr.rated_at,
+      SELECT e.eventid AS ratingid, e.userid, e.movieid, e.rating,
+             e.event_type, e.recorded_at AS rated_at,
              u.userid AS joined_userid, u.deleted_at AS user_deleted_at,
              m.movieid AS joined_movieid, m.deleted_at AS movie_deleted_at
-      FROM personalratings pr
-      LEFT JOIN `user` u ON u.userid = pr.userid
-      LEFT JOIN movieinfo m ON m.movieid = pr.movieid
+      FROM personalratingevent e
+      LEFT JOIN `user` u ON u.userid = e.userid
+      LEFT JOIN movieinfo m ON m.movieid = e.movieid
     """
-    bounds_sql = "SELECT MIN(ratingid) AS lo, MAX(ratingid) AS hi FROM personalratings"
+    bounds_sql = "SELECT MIN(eventid) AS lo, MAX(eventid) AS hi FROM personalratingevent"
     bounds_df = jdbc_read(spark, bounds_sql, args)
     bounds_row = bounds_df.first()
     ratings = jdbc_read(
@@ -137,33 +146,26 @@ def extract_database_snapshot(spark: SparkSession, args) -> tuple[DataFrame, Dat
     quality = ratings.agg(
         F.sum(F.col("userid").isNull().cast("long")).alias("null_userid"),
         F.sum(F.col("movieid").isNull().cast("long")).alias("null_movieid"),
-        F.sum(F.col("rating").isNull().cast("long")).alias("null_rating"),
+        F.sum(((F.col("event_type") == "set") & F.col("rating").isNull()).cast("long")).alias("null_rating"),
         F.sum(F.col("rated_at").isNull().cast("long")).alias("null_rated_at"),
         F.sum(F.col("joined_userid").isNull().cast("long")).alias("orphan_user"),
         F.sum(F.col("joined_movieid").isNull().cast("long")).alias("orphan_movie"),
         F.sum((F.col("user_deleted_at").isNotNull()).cast("long")).alias("deleted_user_rows"),
         F.sum((F.col("movie_deleted_at").isNotNull()).cast("long")).alias("deleted_movie_rows"),
-        F.sum((~F.col("rating").between(1, 5)).cast("long")).alias("invalid_rating"),
+        F.sum(((F.col("event_type") == "set") & ~F.col("rating").between(1, 5)).cast("long")).alias("invalid_rating"),
         F.min("rating").alias("observed_rating_min"),
         F.max("rating").alias("observed_rating_max"),
         F.date_format(F.min("rated_at"), "yyyy-MM-dd HH:mm:ss.SSSSSS").alias("rated_at_min_utc"),
         F.date_format(F.max("rated_at"), "yyyy-MM-dd HH:mm:ss.SSSSSS").alias("rated_at_max_utc"),
     ).first().asDict()
 
-    duplicate_count = (
-        ratings.groupBy("userid", "movieid").count()
-        .filter(F.col("count") > 1).count()
-    )
-    quality["duplicate_user_movie_keys"] = duplicate_count
     quality["input_rows"] = raw_count
     trainable = (
         ratings
         .filter(
             F.col("joined_userid").isNotNull()
             & F.col("joined_movieid").isNotNull()
-            & F.col("user_deleted_at").isNull()
-            & F.col("movie_deleted_at").isNull()
-            & F.col("rating").between(1, 5)
+            & F.col("event_type").isin("set", "delete")
             & F.col("rated_at").isNotNull()
         )
         .select(
@@ -171,12 +173,30 @@ def extract_database_snapshot(spark: SparkSession, args) -> tuple[DataFrame, Dat
             F.col("userid").cast("int").alias("userId"),
             F.col("movieid").cast("int").alias("movieId"),
             F.col("rating").cast("float"),
+            "event_type",
+            "user_deleted_at",
+            "movie_deleted_at",
             F.col("rated_at").cast("timestamp").alias("rated_at"),
         )
         .cache()
     )
+    rating_events = trainable.withColumnRenamed("ratingid", "eventId")\
+        .withColumnRenamed("rated_at", "event_at").cache()
+    current_order = Window.partitionBy("userId", "movieId").orderBy(
+        F.desc("event_at"), F.desc("eventId")
+    )
+    trainable = (rating_events.withColumn("_event_rank", F.row_number().over(current_order))
+                 .filter(F.col("_event_rank") == 1)
+                 .filter((F.col("event_type") == "set") & F.col("rating").between(1, 5))
+                 .filter(F.col("user_deleted_at").isNull() & F.col("movie_deleted_at").isNull())
+                 .drop("_event_rank", "eventId", "event_at", "event_type").cache())
+    quality["duplicate_user_movie_keys"] = (
+        trainable.groupBy("userId", "movieId").count()
+        .filter(F.col("count") > 1).count()
+    )
     quality["trainable_rows"] = trainable.count()
-    quality["filtered_rows"] = raw_count - quality["trainable_rows"]
+    quality["rating_event_rows"] = rating_events.count()
+    quality["filtered_rows"] = raw_count - quality["rating_event_rows"]
     if quality["trainable_rows"] == 0:
         trainable.unpersist()
         raise ValueError("No trainable ratings after quality and soft-delete filtering")
@@ -209,9 +229,10 @@ def extract_database_snapshot(spark: SparkSession, args) -> tuple[DataFrame, Dat
             "age_seconds": (now_utc - latest).total_seconds() if latest else None,
         }
     if args.snapshot_path:
-        quality["source"] = "mysql_personalratings_joined_entities"
+        quality["source"] = "mysql_personalratingevent_joined_entities"
         quality["input_rows"] = raw_count
         trainable.write.mode("errorifexists").parquet(args.snapshot_path.rstrip("/\\") + "/ratings")
+        rating_events.write.mode("errorifexists").parquet(args.snapshot_path.rstrip("/\\") + "/rating_events")
         active_users.write.mode("errorifexists").parquet(args.snapshot_path.rstrip("/\\") + "/active_users")
         active_movies.write.mode("errorifexists").parquet(args.snapshot_path.rstrip("/\\") + "/active_movies")
     category_sql = """
@@ -226,7 +247,19 @@ def extract_database_snapshot(spark: SparkSession, args) -> tuple[DataFrame, Dat
     if args.snapshot_path:
         category_map.write.mode("errorifexists").parquet(args.snapshot_path.rstrip("/\\") + "/movie_categories")
         write_json(args.snapshot_path.rstrip("/\\") + "/quality.json", quality)
-    return ratings, trainable, active_users, active_movies, category_map, quality
+    return rating_events, trainable, active_users, active_movies, category_map, quality
+
+
+def temporal_state_at(rating_events: DataFrame, cutoff: datetime) -> DataFrame:
+    event_order = Window.partitionBy("userId", "movieId").orderBy(
+        F.desc("event_at"), F.desc("eventId")
+    )
+    return (rating_events.filter(F.col("event_at") <= F.lit(cutoff))
+            .withColumn("_event_rank", F.row_number().over(event_order))
+            .filter((F.col("_event_rank") == 1) & (F.col("event_type") == "set"))
+            .filter(F.col("rating").between(1, 5))
+            .filter(F.col("user_deleted_at").isNull() & F.col("movie_deleted_at").isNull())
+            .select("userId", "movieId", "rating", F.col("event_at").alias("rated_at")))
 
 
 def temporal_split(ratings: DataFrame, args):
@@ -240,19 +273,31 @@ def temporal_split(ratings: DataFrame, args):
     elif args.train_cutoff or args.valid_cutoff:
         raise ValueError("Provide both --train-cutoff and --valid-cutoff, or neither")
     else:
-        quantiles = ratings.select(F.col("rated_at").cast("double").alias("epoch"))\
+        quantiles = ratings.select(F.col("event_at").cast("double").alias("epoch"))\
             .approxQuantile("epoch", [0.80, 0.90], 0.001)
         if len(quantiles) != 2:
             raise ValueError("Unable to calculate temporal cutoffs")
         train_cutoff = datetime.fromtimestamp(quantiles[0], timezone.utc)
         valid_cutoff = datetime.fromtimestamp(quantiles[1], timezone.utc)
 
-    train = ratings.filter(F.col("rated_at") <= F.lit(train_cutoff)).cache()
-    valid = ratings.filter(
-        (F.col("rated_at") > F.lit(train_cutoff))
-        & (F.col("rated_at") <= F.lit(valid_cutoff))
-    ).cache()
-    test = ratings.filter(F.col("rated_at") > F.lit(valid_cutoff)).cache()
+    event_order = Window.partitionBy("userId", "movieId").orderBy(
+        F.desc("event_at"), F.desc("eventId")
+    )
+    train = temporal_state_at(ratings, train_cutoff).cache()
+    validation_events = (ratings.filter((F.col("event_at") > F.lit(train_cutoff))
+                                       & (F.col("event_at") <= F.lit(valid_cutoff)))
+                         .withColumn("_event_rank", F.row_number().over(event_order))
+                         .filter((F.col("_event_rank") == 1) & (F.col("event_type") == "set"))
+                         .filter(F.col("user_deleted_at").isNull() & F.col("movie_deleted_at").isNull())
+                         .join(train.select("userId", "movieId"), ["userId", "movieId"], "left_anti"))
+    valid = validation_events.select("userId", "movieId", "rating", F.col("event_at").alias("rated_at")).cache()
+    before_test = temporal_state_at(ratings, valid_cutoff).select("userId", "movieId")
+    test_events = (ratings.filter(F.col("event_at") > F.lit(valid_cutoff))
+                   .withColumn("_event_rank", F.row_number().over(event_order))
+                   .filter((F.col("_event_rank") == 1) & (F.col("event_type") == "set"))
+                   .filter(F.col("user_deleted_at").isNull() & F.col("movie_deleted_at").isNull())
+                   .join(before_test, ["userId", "movieId"], "left_anti"))
+    test = test_events.select("userId", "movieId", "rating", F.col("event_at").alias("rated_at")).cache()
     sizes = (train.count(), valid.count(), test.count())
     if any(size == 0 for size in sizes):
         train.unpersist()
@@ -627,6 +672,7 @@ def fill_and_publish_candidates(model, ratings: DataFrame, active_users: DataFra
             F.col("userId").alias("userid"), F.col("movieId").alias("movieid"),
             F.col("position").cast("int"), "movie_rating_snapshot",
             F.col("score").cast("decimal(10,6)").alias("prediction_score"),
+            F.col("source").alias("recommendation_source"),
             F.lit(args.model_version).alias("algorithm_version"),
             F.current_timestamp().alias("generated_at"),
         )
@@ -711,15 +757,23 @@ def write_json(path: str, payload: dict) -> None:
         json.dump(payload, stream, indent=2, sort_keys=True, default=str)
 
 
-def export_user_recommendations_jsonl(frame: DataFrame, root: str, batch_id: str) -> str:
+def export_user_recommendations_jsonl(frame: DataFrame, ratings: DataFrame, root: str, batch_id: str) -> str:
     """Publish immutable per-user JSONL files without Hadoop's local filesystem."""
     publish_root = Path(root).resolve()
     batch_root = publish_root / "batches" / batch_id
     users_root = batch_root / "users"
     users_root.mkdir(parents=True, exist_ok=False)
+    hot_pool_path = batch_root / "hot_pool.json"
+    hot_pool = (ratings.groupBy("movieId").agg(
+        F.count("*").alias("rating_count"), F.avg("rating").alias("mean_rating"),
+    ).withColumn("hot_score", F.col("rating_count") * F.col("mean_rating"))
+        .orderBy(F.desc("hot_score"), F.asc("movieId")).limit(100)
+        .select("movieId").collect())
+    with hot_pool_path.open("x", encoding="utf-8") as stream:
+        json.dump([int(row.movieId) for row in hot_pool], stream)
     columns = (
         "userid", "movieid", "position", "prediction_score",
-        "movie_rating_snapshot", "algorithm_version", "generated_at",
+        "movie_rating_snapshot", "recommendation_source", "algorithm_version", "generated_at",
     )
     required = set(columns)
     missing = required - set(frame.columns)
@@ -747,12 +801,7 @@ def export_user_recommendations_jsonl(frame: DataFrame, root: str, batch_id: str
         current_rows.append(item)
     flush_user(current_user, current_rows)
 
-    pointer = {"batch_id": batch_id, "users_dir": str(users_root), "format": "jsonl-v1"}
     publish_root.mkdir(parents=True, exist_ok=True)
-    pointer_tmp = publish_root / f"latest.{batch_id}.tmp"
-    with pointer_tmp.open("x", encoding="utf-8") as stream:
-        json.dump(pointer, stream, sort_keys=True)
-    os.replace(pointer_tmp, publish_root / "latest.json")
     return str(batch_root)
 
 
@@ -784,7 +833,9 @@ def build_parser():
     parser.add_argument("--train-cutoff", default=os.getenv("ALS_TRAIN_CUTOFF"))
     parser.add_argument("--valid-cutoff", default=os.getenv("ALS_VALID_CUTOFF"))
     parser.add_argument("--split-mode", choices=("per_user_random", "rated_at"),
-                        default=os.getenv("ALS_SPLIT_MODE", "per_user_random"))
+                        default=os.getenv("ALS_SPLIT_MODE", "rated_at"))
+    parser.add_argument("--allow-random-bootstrap", action="store_true",
+                        help="use a marked random holdout only when temporal partitions are not yet viable")
     parser.add_argument("--model-version", default="als-explicit-v1")
     parser.add_argument("--batch-id", default=None)
     parser.add_argument("--model-path", default=None)
@@ -870,23 +921,35 @@ def run(args) -> dict:
             raise ValueError(
                 f"Found {quality['duplicate_user_movie_keys']} duplicate (userid,movieid) keys; refusing nondeterministic training"
             )
-        logger.info("snapshot_semantics source=%s; rated_at is last current-rating update, not immutable rating history",
+        logger.info("snapshot_semantics source=%s; temporal split uses append-only rating events",
                     "parquet_snapshot" if args.input_snapshot else "current MySQL multi-query extraction")
 
         stage_started = time.monotonic()
+        effective_split_mode = args.split_mode
         if args.split_mode == "per_user_random":
             train, valid, test, train_cutoff, valid_cutoff, split_sizes = per_user_random_split(ratings, args)
         else:
-            train, valid, test, train_cutoff, valid_cutoff, split_sizes = temporal_split(ratings, args)
+            try:
+                train, valid, test, train_cutoff, valid_cutoff, split_sizes = temporal_split(raw, args)
+            except ValueError as exc:
+                temporal_data_not_ready = (
+                    "Unable to calculate temporal cutoffs" in str(exc)
+                    or "Temporal split produced an empty partition" in str(exc)
+                )
+                if not args.allow_random_bootstrap or not temporal_data_not_ready:
+                    raise
+                logger.warning("temporal_history_not_ready; using explicitly marked random bootstrap split")
+                train, valid, test, train_cutoff, valid_cutoff, split_sizes = per_user_random_split(ratings, args)
+                effective_split_mode = "per_user_random_bootstrap"
         cached.extend([train, valid, test])
         logger.info("temporal_split %s", json.dumps({
-            "mode": args.split_mode,
+            "mode": effective_split_mode,
             "train_rows": split_sizes[0], "valid_rows": split_sizes[1], "test_rows": split_sizes[2],
             "train_cutoff_utc": train_cutoff.isoformat() if train_cutoff else None,
             "valid_cutoff_utc": valid_cutoff.isoformat() if valid_cutoff else None,
-            "semantics": ("deterministic per-user holdout of current ratings; not a future-event backtest"
-                          if args.split_mode == "per_user_random" else
-                          "rated_at is current-rating update time; not immutable rating history"),
+            "semantics": ("deterministic per-user holdout of current rating state; diagnostic only"
+                          if effective_split_mode.startswith("per_user_random") else
+                          "point-in-time state reconstructed from append-only rating events"),
         }, sort_keys=True))
         logger.info("stage_complete name=temporal_split seconds=%.3f", time.monotonic() - stage_started)
 
@@ -907,13 +970,18 @@ def run(args) -> dict:
         logger.info("selected_hybrid_weight value=%s", args.selected_hybrid_weight)
         logger.info("stage_complete name=validation_blend seconds=%.3f", time.monotonic() - stage_started)
         stage_started = time.monotonic()
-        evaluation_model = als_estimator(args, best_rank, best_iter, best_reg).fit(train.unionByName(valid))
+        evaluation_ratings = (
+            temporal_state_at(raw, valid_cutoff)
+            if effective_split_mode == "rated_at"
+            else train.unionByName(valid)
+        )
+        evaluation_model = als_estimator(args, best_rank, best_iter, best_reg).fit(evaluation_ratings)
         test_regression = regression_metrics(evaluation_model, test, logger, "test_holdout")
         logger.info("stage_complete name=test_evaluation seconds=%.3f", time.monotonic() - stage_started)
 
         stage_started = time.monotonic()
         ranking = evaluate_ranking_methods(
-            evaluation_model, train.unionByName(valid), test, active_users,
+            evaluation_model, evaluation_ratings, test, active_users,
             active_movies.select("movieId"), category_map, args, logger, cached,
             methods=("als", "popularity", "bayesian", "random", "hybrid"),
             sample_users=args.ranking_user_sample,
@@ -973,7 +1041,7 @@ def run(args) -> dict:
                     # rows; this avoids stale cached SparkPlan sessions on Windows.
                     output.unpersist(blocking=True)
                     published_path = export_user_recommendations_jsonl(
-                        output, args.jsonl_recommendations_root, args.batch_id
+                        output, ratings, args.jsonl_recommendations_root, args.batch_id
                     )
                     jsonl_recommendations_path = published_path
                     logger.info("recommendations_jsonl_published path=%s rows=%s",
@@ -989,12 +1057,18 @@ def run(args) -> dict:
 
         metadata = {
             "run_id": run_id, "batch_id": args.batch_id,
+            "code_sha256": {
+                "als_job": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                "recommendation_worker": hashlib.sha256(
+                    (BACKEND_ROOT / "app" / "recommendation_tasks.py").read_bytes()
+                ).hexdigest(),
+            },
             "started_at_utc": started_at_utc.isoformat(),
             "completed_at_utc": datetime.now(timezone.utc).isoformat(),
             "snapshot_id": None if args.no_snapshot else run_id,
             "input": {"source": ("mysql_ephemeral_no_snapshot" if args.no_snapshot else
                                    "parquet_snapshot" if args.input_snapshot else
-                                   "MySQL personalratings joined to user/movieinfo"),
+                                   "MySQL personalratingevent joined to user/movieinfo"),
                       "snapshot_path": None if args.no_snapshot else (args.input_snapshot or args.snapshot_path),
                       "snapshot_paths": None if args.no_snapshot else {
                           "ratings": (args.input_snapshot or args.snapshot_path).rstrip("/\\") + "/ratings",
@@ -1006,15 +1080,24 @@ def run(args) -> dict:
                       "quality": quality, "soft_delete_only": True,
                       "cross_table_snapshot_atomic": False,
                       "snapshot_replay": bool(args.input_snapshot),
-                      "rating_history_semantics": "current row; rated_at is last update, not immutable history"},
-            "data_split": {"mode": args.split_mode, "train_rows": split_sizes[0], "valid_rows": split_sizes[1],
+                      "rating_history_semantics": "append-only events; legacy state begins at migration time"},
+            "data_split": {"mode": effective_split_mode, "train_rows": split_sizes[0], "valid_rows": split_sizes[1],
                             "test_rows": split_sizes[2],
                             "train_cutoff_utc": train_cutoff.isoformat() if train_cutoff else None,
                             "valid_cutoff_utc": valid_cutoff.isoformat() if valid_cutoff else None,
-                            "semantics": ("deterministic per-user holdout of current ratings; not a future-event backtest"
-                                          if args.split_mode == "per_user_random" else
-                                          "rated_at is current-rating update time; not immutable rating history")},
+            "semantics": ("deterministic per-user holdout of current rating state; diagnostic only"
+                                          if effective_split_mode.startswith("per_user_random") else
+                          "point-in-time state reconstructed from append-only rating events")},
             "spark_version": SPARK_VERSION,
+            "python_version": platform.python_version(),
+            "worker_ranking": {
+                "offline_weight": float(os.getenv("RECOMMENDATION_OFFLINE_RANK_WEIGHT", "0.75")),
+                "popularity_weight": float(os.getenv("RECOMMENDATION_POPULARITY_RANK_WEIGHT", "0.10")),
+                "profile_weight": float(os.getenv("RECOMMENDATION_PROFILE_RANK_WEIGHT", "0.15")),
+                "click_boost": float(os.getenv("RECOMMENDATION_CLICK_BOOST", "0.10")),
+                "feedback_lookback_days": int(os.getenv("RECOMMENDATION_FEEDBACK_LOOKBACK_DAYS", "90")),
+            },
+            "candidate_policy": "offline Top-20 union published point-in-time popularity Top-100; filter seen/deleted, profile and feedback rerank, return Top-20",
             "parameters": {"rank_grid": args.rank_grid if args.tune else [args.rank],
                            "iter_grid": args.iter_grid if args.tune else [args.max_iter],
                            "reg_grid": args.reg_grid if args.tune else [args.reg_param],
@@ -1025,7 +1108,7 @@ def run(args) -> dict:
                             "bayes_prior_strength": args.bayes_prior_strength,
                             "ranking_user_sample": args.ranking_user_sample,
                             "max_ranking_pairs": args.max_ranking_pairs,
-                            "split_mode": args.split_mode,
+                            "split_mode": effective_split_mode,
                            "positive_threshold": args.positive_threshold, "top_n": args.top_n,
                            "candidate_multiplier": args.candidate_multiplier,
                            "model_version": args.model_version,
@@ -1047,9 +1130,26 @@ def run(args) -> dict:
             "model_path": args.model_path,
         }
         logger.info("run_summary %s", json.dumps(metadata, sort_keys=True, default=str))
-        if args.metadata_path:
-            write_json(args.metadata_path, metadata)
-            logger.info("metadata_written path=%s", args.metadata_path)
+        metadata_path = args.metadata_path
+        if jsonl_recommendations_path:
+            metadata_path = metadata_path or str(Path(jsonl_recommendations_path) / "metadata.json")
+        if metadata_path:
+            write_json(metadata_path, metadata)
+            logger.info("metadata_written path=%s", metadata_path)
+        if jsonl_recommendations_path:
+            publish_root = Path(args.jsonl_recommendations_root).resolve()
+            batch_root = Path(jsonl_recommendations_path).resolve()
+            pointer = {
+                "batch_id": args.batch_id,
+                "users_dir": str(batch_root / "users"),
+                "hot_pool_path": str(batch_root / "hot_pool.json"),
+                "metadata_path": str(Path(metadata_path).resolve()),
+                "format": "jsonl-v2",
+            }
+            pointer_tmp = publish_root / f"latest.{args.batch_id}.tmp"
+            with pointer_tmp.open("x", encoding="utf-8") as stream:
+                json.dump(pointer, stream, sort_keys=True)
+            os.replace(pointer_tmp, publish_root / "latest.json")
         logger.info("job_complete elapsed_seconds=%.3f", time.monotonic() - started)
         return metadata
     finally:

@@ -55,15 +55,22 @@ def _assert_recommendation_database() -> None:
         raise RuntimeError("RECOMMENDATION_WRITE_URL must target the configured database")
 
 
-def _load_als_for_user(user_id: int) -> list[dict]:
+def _load_recommendation_manifest() -> dict | None:
     root = Path(os.environ["ALS_RECOMMENDATION_ROOT"]).resolve()
     pointer_path = root / "latest.json"
     if not pointer_path.is_file():
-        return []
+        return None
     with pointer_path.open("r", encoding="utf-8") as stream:
         pointer = json.load(stream)
-    if pointer.get("format") != "jsonl-v1" or not pointer.get("batch_id"):
+    if pointer.get("format") not in {"jsonl-v1", "jsonl-v2"} or not pointer.get("batch_id"):
         raise ValueError("Invalid ALS recommendation manifest")
+    return pointer
+
+
+def _load_als_for_user(user_id: int, pointer: dict | None) -> list[dict]:
+    if pointer is None:
+        return []
+    root = Path(os.environ["ALS_RECOMMENDATION_ROOT"]).resolve()
     users_dir = Path(pointer["users_dir"]).resolve()
     if root not in users_dir.parents:
         raise ValueError("ALS recommendation manifest points outside the configured shared root")
@@ -78,6 +85,20 @@ def _load_als_for_user(user_id: int) -> list[dict]:
                 raise ValueError("ALS JSONL user id does not match requested user")
             results.append(row)
     return sorted(results, key=lambda row: (int(row["position"]), int(row["movieid"])))
+
+
+def _load_published_hot_ids(pointer: dict | None) -> list[int] | None:
+    if pointer is None:
+        return None
+    root = Path(os.environ["ALS_RECOMMENDATION_ROOT"]).resolve()
+    hot_path_value = pointer.get("hot_pool_path")
+    if not hot_path_value:
+        return None
+    hot_path = Path(hot_path_value).resolve()
+    if root not in hot_path.parents:
+        raise ValueError("ALS manifest hot pool points outside the configured shared root")
+    with hot_path.open("r", encoding="utf-8") as stream:
+        return [int(movie_id) for movie_id in json.load(stream)]
 
 
 def feedback_adjusted_score(score: float, event_types: set[str]) -> float | None:
@@ -106,9 +127,10 @@ async def _build_response(user_id: int, request_id: str, rows: list[dict]) -> di
             "position": position,
             "prediction_score": float(score) if score is not None and current_score else None,
             "recommendation_source": (
-                "popular_fallback" if "popular-fallback" in version
-                else "als_rerank" if current_score
-                else "legacy"
+                "als_rerank" if row.get("recommendation_source") == "als_hybrid"
+                else row.get("recommendation_source")
+                or ("popular_fallback" if "popular-fallback" in version else None)
+                or ("als_rerank" if current_score else "legacy")
             ),
         })
     return {"code": 200, "request_id": request_id, "items": items}
@@ -117,6 +139,7 @@ async def _build_response(user_id: int, request_id: str, rows: list[dict]) -> di
 async def _existing_request(user_id: int, request_id: str):
     rows = await RecommendationItem.filter(request_id=request_id).order_by("position").values(
         "user_id", "movie_id", "position", "prediction_score", "algorithm_version",
+        "recommendation_source",
     )
     if not rows:
         return None
@@ -141,8 +164,8 @@ async def _insert_recommendation_rows(records: list[RecommendationItem]) -> None
     insert_sql = """
         INSERT INTO recommendationitem
           (request_id, userid, movieid, position, movie_rating_snapshot,
-           prediction_score, algorithm_version, generated_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+           prediction_score, algorithm_version, recommendation_source, generated_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
     """
     try:
         async with connection.cursor() as cursor:
@@ -153,7 +176,8 @@ async def _insert_recommendation_rows(records: list[RecommendationItem]) -> None
             await cursor.executemany(insert_sql, [(
                 row.request_id, row.user_id, row.movie_id, row.position,
                 row.movie_rating_snapshot, row.prediction_score,
-                row.algorithm_version, row.generated_at.replace(tzinfo=None),
+                row.algorithm_version, row.recommendation_source,
+                row.generated_at.replace(tzinfo=None),
             ) for row in records])
         await connection.commit()
     except Exception:
@@ -207,7 +231,8 @@ async def _generate(user_id: int, request_id: str) -> dict:
         for row in feedback_rows:
             feedback_by_movie.setdefault(int(row["recommendation__movie_id"]), set()).add(row["event_type"])
 
-        als_rows = _load_als_for_user(user_id)
+        manifest = _load_recommendation_manifest()
+        als_rows = _load_als_for_user(user_id, manifest)
         als_ids = [int(row["movieid"]) for row in als_rows]
         if len(als_ids) != len(set(als_ids)):
             raise ValueError("ALS JSONL contains duplicate movie ids for one user")
@@ -221,12 +246,16 @@ async def _generate(user_id: int, request_id: str) -> dict:
             als_ranked.append({
                 "movie": movie_map[movie_id],
                 "offline_position": len(als_ranked) + 1,
+                "recommendation_source": row.get("recommendation_source", "als_hybrid"),
                 "algorithm_version": RANKING_VERSION,
             })
 
-        hot_ids = await read_hot_cache_ids(limit=max(TOP_N * 5, 100))
-        if hot_ids:
-            hot_rows = await MovieInfo.filter(movieid__in=hot_ids, deleted_at=None)
+        hot_ids = _load_published_hot_ids(manifest)
+        if hot_ids is None:
+            hot_ids = await read_hot_cache_ids(limit=max(TOP_N * 5, 100))
+        if hot_ids is not None:
+            hot_rows = (await MovieInfo.filter(movieid__in=hot_ids, deleted_at=None)
+                        if hot_ids else [])
             hot_map = {movie.movieid: movie for movie in hot_rows}
             hot_movies = [hot_map[movie_id] for movie_id in hot_ids if movie_id in hot_map]
         else:
@@ -253,7 +282,8 @@ async def _generate(user_id: int, request_id: str) -> dict:
                 item = {
                     "movie": movie,
                     "offline_position": None,
-                    "algorithm_version": RANKING_VERSION + "+popular-fallback",
+                    "recommendation_source": "popular_fallback",
+                    "algorithm_version": RANKING_VERSION,
                 }
                 candidates_by_id[movie.movieid] = item
             item["popularity_score"] = 1.0 - (hot_position - 1) / hot_denominator
@@ -314,7 +344,13 @@ async def _generate(user_id: int, request_id: str) -> dict:
             "picture": item["movie"].picture,
             "position": position,
             "prediction_score": round(float(item["score"]), 6),
-            "recommendation_source": "popular_fallback" if "popular-fallback" in item["algorithm_version"] else "als_rerank",
+            "recommendation_source": (
+                "als_rerank" if item.get("recommendation_source") == "als_hybrid"
+                else item.get("recommendation_source") or (
+                "als_rerank" if item["offline_position"] is not None
+                else "popular_fallback"
+                )
+            ),
         } for position, item in enumerate(candidates, start=1)]
         response = {"code": 200, "request_id": request_id, "items": response_items}
 
@@ -331,6 +367,13 @@ async def _generate(user_id: int, request_id: str) -> dict:
                 ),
                 prediction_score=Decimal(str(round(float(item["score"]), 6))),
                 algorithm_version=item["algorithm_version"],
+                recommendation_source=(
+                    "als_rerank" if item.get("recommendation_source") == "als_hybrid"
+                    else item.get("recommendation_source") or (
+                    "als_rerank" if item["offline_position"] is not None
+                    else "popular_fallback"
+                    )
+                ),
                 generated_at=now,
             ) for position, item in enumerate(candidates, start=1)]
 
@@ -396,15 +439,24 @@ def refresh_user_recommendations_task(self, user_id: int, request_id: str) -> di
     retry_backoff=True,
 )
 def train_als_candidates_task(self) -> dict:
-    """Run the offline Spark job and atomically publish its JSONL manifest."""
+    """Train from a replayable snapshot before publishing a completed batch."""
     project_root = Path(__file__).resolve().parents[2]
     job_path = project_root / "backend" / "jobs" / "als_recommender.py"
     publish_root = Path(os.environ["ALS_RECOMMENDATION_ROOT"]).resolve()
+    run_id = uuid4().hex
+    run_root = publish_root / "runs" / run_id
+    snapshot_root = run_root / "snapshot"
+    snapshot_root.mkdir(parents=True, exist_ok=False)
     timeout = int(os.getenv("ALS_TRAIN_TIMEOUT_SECONDS", "14400"))
     command = [
         sys.executable,
         str(job_path),
-        "--no-snapshot",
+        "--snapshot-path", str(snapshot_root),
+        "--model-path", str(run_root / "model"),
+        "--metadata-path", str(run_root / "metadata.json"),
+        "--split-mode", "rated_at",
+        "--allow-random-bootstrap",
+        "--batch-id", run_id,
         "--jsonl-recommendations-root",
         str(publish_root),
     ]
@@ -417,7 +469,16 @@ def train_als_candidates_task(self) -> dict:
     manifest_path = publish_root / "latest.json"
     with manifest_path.open("r", encoding="utf-8") as stream:
         manifest = json.load(stream)
-    if manifest.get("format") != "jsonl-v1" or not manifest.get("batch_id"):
+    if manifest.get("format") != "jsonl-v2" or not manifest.get("batch_id"):
         raise RuntimeError("ALS job completed without publishing a valid JSONL manifest")
-    LOG.info("als_candidates_published batch_id=%s", manifest["batch_id"])
-    return {"batch_id": manifest["batch_id"], "users_dir": manifest["users_dir"]}
+    if manifest["batch_id"] != run_id:
+        raise RuntimeError("ALS job did not publish this run, likely because its recommendation output was empty")
+    metadata_path = Path(manifest["metadata_path"])
+    if not metadata_path.is_file() or not Path(manifest["hot_pool_path"]).is_file():
+        raise RuntimeError("ALS manifest references an incomplete batch")
+    LOG.info("als_candidates_published batch_id=%s run_id=%s", manifest["batch_id"], run_id)
+    return {
+        "batch_id": manifest["batch_id"], "users_dir": manifest["users_dir"],
+        "snapshot_path": str(snapshot_root), "model_path": str(run_root / "model"),
+        "metadata_path": str(metadata_path),
+    }

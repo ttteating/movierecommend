@@ -94,7 +94,7 @@ adminuser ——< adminoperationlog
 
 约束：PK `ratingid`，UQ `uk_personalratings_user_movie(userid, movieid)`，FK `fk_personalratings_user`、`fk_personalratings_movie`，删除规则均为 RESTRICT，CK `chk_personalratings_rating` 限制 1–5，IDX `idx_personalratings_movie_rating(movieid, rating)`、`idx_personalratings_user_rated(userid, rated_at)`。从旧 0–5 约束升级时先检查没有 0 分记录，再执行 `backend/migrations/0002_personalratings_one_to_five.sql`；迁移不会删除评分。
 
-ALS 模型反馈从 `(userid, movieid, rating, rated_at)` 读取，使用显式反馈；训练只使用 `personalratings`，按 `user.deleted_at`、`movieinfo.deleted_at` 排除软删除实体，不按 `user.status` 过滤，也不使用收藏行为。当前表不包含独立的评分变更事件，因此 `rated_at` 时间切分不能还原评分修改前的历史快照。
+ALS 显式训练使用 `personalratings` 当前状态；前向评估使用 `personalratingevent` 按 `recorded_at` 重建状态。迁移基线以前的评分修改历史无法恢复。
 
 ### `trainingdataset`：离线训练数据集元信息
 | 字段 | 类型 | 可空 | 说明 |
@@ -222,8 +222,9 @@ ALS 模型反馈从 `(userid, movieid, rating, rated_at)` 读取，使用显式�
 | `movieid` | int | 否 | FK → `movieinfo.movieid`。 |
 | `position` | int | 否 | 该电影在本批次的排序位置。 |
 | `movie_rating_snapshot` | decimal(4,1) | 是 | 生成时电影业务评分快照，不是 ALS 预测值。 |
-| `prediction_score` | decimal(10,6) | 是 | ALS 或者其他算法的预测分/排序分。 |
+| `prediction_score` | decimal(10,6) | 是 | 0–1 列表内排序分，不是 ALS 1–5 预测分，也不能跨用户或批次比较。 |
 | `algorithm_version` | varchar(100) | 是 | 算法或者模型版本标识。 |
+| `recommendation_source` | varchar(30) | 是 | `als_rerank`、`popular_fallback`；旧记录为空时按 `legacy` 展示。 |
 | `generated_at` | datetime(6) | 否 | 推荐条目生成时间。 |
 
 约束：PK `recommendationid`，UQ `uk_recommendationitem_request_movie(request_id, movieid)`，避免一个请求重复推荐同一部电影，IDX `idx_recommendationitem_user_generated(userid, generated_at)`，FK 用户和电影均为 RESTRICT。当前没有独立的推荐请求表，`request_id` 的用户归属和位置唯一性由应用保证。
@@ -273,15 +274,15 @@ ALS 模型反馈从 `(userid, movieid, rating, rated_at)` 读取，使用显式�
 | 管理操作量 | `adminoperationlog` | 按管理员、操作类型、目标和 UTC 时间范围聚合。 |
 
 ## 数据处理接口注意事项
-- 当前 ALS 评分源仅为 `personalratings` 的当前有效评分；本项目配置不合并 `trainingrating`，也不使用 `userfavorite` 作为隐式反馈。应用用户表为空时不能把外部评分伪造成站内用户评分。
+- 生产 ALS 评分源为 `personalratings` 的当前有效状态；前向评估从 `personalratingevent` 重建状态。本项目不合并 `trainingrating`，也不使用 `userfavorite` 作为隐式反馈。
 - 电影 ID 由导入数据提供。外部数据集的电影 ID 必须先映射到 `movieinfo.movieid`；不能确认映射时应在导入侧保留外部电影键并隔离未匹配行，当前 schema 尚无通用电影映射表。
 - `movieinfo.averating/numrating` 和 `personalratings` 聚合结果可能来自不同来源；下游报表和推荐特征必须标注使用哪一种口径。
-- 训练任务、数据快照版本、评估指标、模型文件位置、任务状态和模型发布/回滚不由当前业务表管理。其持久化位置与 Celery/Spark 任务约定需要另行确认；Redis 只作为任务消息代理、短期状态缓存。
+- 训练快照、模型、metadata 和发布 manifest 保存在 `ALS_RECOMMENDATION_ROOT` 下的不可变运行目录；Redis 继续用作 Celery 消息代理和短期状态缓存。
 - MySQL 外键限制物理删除，但软删除不会自动级联。分析查询、ALS 数据抽取和推荐召回过滤都必须明确是否排除已软删除的用户、电影、评论或者分类。
 
 ## 当前限制与待定口径
 - `trainingdataset` 目前只有名称和评分范围，缺少数据版本、来源许可、校验和、导入状态以及记录数等可复现元信息。
-- `personalratings` 只保存当前评分；如果要分析评分修改历史，需要新增追加式评分事件表。
+- `personalratings` 保存当前评分，`personalratingevent` 保存迁移后追加的评分修改历史；迁移前的修改无法还原。
 - 推荐请求尚无独立实体，不能单独保存请求参数、召回数量或者失败信息；目前只能从推荐条目里的 `request_id` 聚合。
 - 曝光/点击事件的去重键、去重窗口、CTR 口径、“不感兴趣”率定义以及推荐请求失败统计口径待确认。
 - `recommendresult` 是否还被现有接口使用以及其下线时间待确认。

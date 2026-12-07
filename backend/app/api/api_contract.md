@@ -43,6 +43,7 @@
 | GET | `/api/favorites/me` | 用户 | 当前用户收藏列表 |
 | POST | `/api/favorites/toggle` | 用户 | 新增、更新、取消或恢复收藏 |
 | GET | `/api/comments/movies/{movieid}/comments` | 公开 | 电影评论列表 |
+| GET | `/api/comments/popular` | 公开 | 按有效点赞数排序的热门影评 |
 | POST | `/api/comments` | 用户 | 发布评论 |
 | GET | `/api/comments/me` | 用户 | 当前用户评论列表 |
 | DELETE | `/api/comments/{commentid}` | 评论作者 | 软删除自己的评论 |
@@ -134,6 +135,8 @@
 
 **电影评论** `GET /api/comments/movies/{movieid}/comments`：分页参数 `page`、`page_size` 同上。返回未删除且对外可见的评论列表，含评论内容、用户信息、点赞数、当前用户 `liked` 状态及分页字段。当前 `review_pending` 评论仍可见。
 
+**热门影评** `GET /api/comments/popular`：分页参数 `page`、`page_size` 同上。返回所有未删除且对外可见的评论，按有效点赞数降序排列；点赞数相同时按发布时间和评论 ID 倒序排列。返回字段与电影评论列表一致，当前 `review_pending` 评论仍可见。
+
 **发布评论** `POST /api/comments`：`{"movieid":1,"content":"A review"}`，内容去除首尾空格后需 1-500 字符，成功 `201`。
 
 **我的评论** `GET /api/comments/me`：分页参数同上。**删除评论** `DELETE /api/comments/{commentid}`：仅作者可删，软删除。
@@ -158,9 +161,9 @@ Celery 任务读取离线 ALS JSONL 候选，使用 ALS 候选次序、热门榜
 
 评分事务提交后，`POST /api/ratings/submit` 会尝试投递 `recommendation.refresh_user`，响应增加 `recommendation_refresh_queued` 和 `recommendation_request_id`。刷新失败不回滚已提交评分。该快速刷新复用离线 ALS 候选并更新类型偏好重排；不启动 Spark，也不即时重训 ALS 因子。
 
-曝光、点击和“不感兴趣”事件会被记录到 `recommendationevent`；近 90 天点击和不感兴趣事件进入在线重排，事件尚未用于 ALS 训练。
+曝光、点击和“不感兴趣”事件会被记录到 `recommendationevent`；近 90 天点击和不感兴趣事件进入在线重排。点击和“不感兴趣”提交后会异步刷新当前用户结果，事件尚未用于 ALS 训练。
 
-**相似电影** `GET /api/recommend/similar/{movieid}?limit=10`：公开访问，`limit` 默认 10、范围 1-50；优先用 `moviecategory` 类别集合计算 Jaccard 相似度，再按评分、热度和 ID 稳定排序；无分类关联时回退到 `typelist` token Jaccard。候选池最多 5,000 部。
+**相似电影** `GET /api/recommend/similar/{movieid}?limit=10`：公开访问，`limit` 默认 10、范围 1-50；软删除分类、关系及电影不参与计算。优先用 `moviecategory` 类别集合计算 Jaccard 相似度，再按评分、热度和 ID 稳定排序；无有效分类关联时回退到按完整类型词元计算的 Jaccard。
 
 **推荐事件** `POST /api/recommend/event`：`{"request_id":"<request_id>","movieid":1,"event_type":"impression"}`。事件类型为 `impression|click|not_interested`；请求批次和电影必须属于当前用户且电影有效。
 

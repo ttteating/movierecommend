@@ -130,6 +130,26 @@ class PersonalRating(models.Model):
         ),)
 
 
+class PersonalRatingEvent(models.Model):
+    """Append-only score state changes used by forward-time evaluations."""
+    eventid = fields.BigIntField(pk=True)
+    user = fields.ForeignKeyField(
+        "models.User", related_name="rating_events", source_field="userid",
+        on_delete=fields.RESTRICT,
+    )
+    movie = fields.ForeignKeyField(
+        "models.MovieInfo", related_name="rating_events", source_field="movieid",
+        on_delete=fields.RESTRICT,
+    )
+    rating = fields.IntField(null=True)
+    event_type = fields.CharField(max_length=20)
+    recorded_at = fields.DatetimeField()
+
+    class Meta:
+        table = "personalratingevent"
+        indexes = (("user", "movie", "recorded_at"), ("recorded_at",))
+
+
 class TrainingDataset(models.Model):
     datasetid = fields.IntField(pk=True)
     dataset_key = fields.CharField(max_length=100, unique=True)
@@ -370,6 +390,7 @@ class RecommendationItem(models.Model):
         null=True,
     )
     algorithm_version = fields.CharField(max_length=100, null=True)
+    recommendation_source = fields.CharField(max_length=30, null=True)
     generated_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:

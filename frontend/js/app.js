@@ -1757,50 +1757,35 @@
       document.getElementById('featNext').addEventListener('click', () => featGo(fi + 1));
 
       /* 事件与交互 */
-      body.querySelectorAll('[data-act="detail"]').forEach(b => b.addEventListener('click', e => {
+      body.querySelectorAll('[data-act="detail"]').forEach(b => b.addEventListener('click', async e => {
         e.stopPropagation();
-        this.trackRecEvent(b.dataset.id, 'click');
+        await this.trackRecEvent(b.dataset.id, 'click');
         location.hash = '#/movie/' + b.dataset.id;
       }));
       body.querySelectorAll('[data-act="not"]').forEach(b => b.addEventListener('click', async e => {
         e.stopPropagation();
         if (b.disabled) return;
         const id = Number(b.dataset.id);
-        const requestId = renderedRequestId;
-        b.disabled = true;
-        try {
-          if (!requestId || !Number.isInteger(id) || id <= 0) {
-            throw new Error('推荐信息无效，请刷新后重试');
+        const card = b.closest('.rec-card') || b.closest('.feat-slide');
+        if (card) card.style.display = 'none';
+        this.trackRecEvent(id, 'not_interested').then(async refreshId => {
+          if (!refreshId) return;
+          const current = await Api.recommendResult().catch(() => null);
+          const newer = await this.waitForRecommendationRequest(refreshId, current);
+          if (!newer || newer.request_id !== refreshId || !newer.items || !newer.items.length) return;
+          sessionStorage.removeItem('recommendation_refresh_request_id');
+          const enriched = await this.enrichRecItems(newer.items);
+          this.recRequestId = newer.request_id;
+          this.saveRecCache(newer.request_id, enriched);
+          if (document.getElementById('recBody') === body) {
+            this.renderRecommendResult(body, enriched);
           }
-          await Api.recommendEvent(requestId, id, 'not_interested');
-          const remaining = items.filter(it => Number(it.movieid) !== id);
-          items = remaining.map((item, index) => ({ ...item, position: index + 1 }));
-          this.saveRecCache(requestId, items);
-          body.querySelectorAll('.rec-card, .feat-slide').forEach(card => {
-            if (Number(card.dataset.id) === id) card.style.display = 'none';
-          });
-          try {
-            const updated = await Api.recommendResult();
-            const enriched = await this.enrichRecItems(updated.items || []);
-            this.saveRecCache(updated.request_id, enriched);
-            if (document.getElementById('recBody') === body) {
-              this.recRequestId = updated.request_id;
-              this.renderRecommendResult(body, enriched);
-            }
-          } catch (refreshError) {
-            if (document.getElementById('recBody') === body) this.renderRecommendResult(body, items);
-            UI.toast('反馈已保存，补位暂未完成，请刷新重试', 'warn');
-          }
-          UI.toast('已记录“不感兴趣”反馈', 'ok');
-        } catch (err) {
-          UI.toast(typeof err.detail === 'string' ? err.detail : (err.message || '反馈保存失败，请重试'), 'error');
-        } finally {
-          b.disabled = false;
-        }
+        });
+        UI.toast('已记录“不感兴趣”反馈', 'ok');
       }));
-      body.querySelectorAll('.rec-card').forEach(c => c.addEventListener('click', e => {
+      body.querySelectorAll('.rec-card').forEach(c => c.addEventListener('click', async e => {
         if (e.target.closest('[data-act]')) return;
-        this.trackRecEvent(c.dataset.id, 'click');
+        await this.trackRecEvent(c.dataset.id, 'click');
         location.hash = '#/movie/' + c.dataset.id;
       }));
 
@@ -1833,8 +1818,16 @@
     },
 
     trackRecEvent(movieid, type) {
-      if (!this.recRequestId) return;
-      Api.recommendEvent(this.recRequestId, Number(movieid), type).catch(() => { /* 静默失败 */ });
+      if (!this.recRequestId) return Promise.resolve(null);
+      return Api.recommendEvent(this.recRequestId, Number(movieid), type)
+        .then(result => {
+          if (!result || !result.recommendation_request_id) return null;
+          sessionStorage.setItem(
+            'recommendation_refresh_request_id', result.recommendation_request_id,
+          );
+          return result.recommendation_request_id;
+        })
+        .catch(() => null);
     },
 
     /* Spark 三步加载动效 + 生成推荐 */

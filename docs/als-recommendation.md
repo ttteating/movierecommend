@@ -2,9 +2,9 @@
 
 ## 数据与数据库口径
 
-- 交互唯一来源是 `personalratings(userid,movieid,rating,rated_at)`；显式 ALS (`implicitPrefs=False`)，评分 1–5。
+- 在线当前评分仍存于 `personalratings`；新增 `personalratingevent` 追加保存每次评分变更。显式 ALS (`implicitPrefs=False`)，评分 1–5。
 - 只过滤 `user.deleted_at` 和 `movieinfo.deleted_at`；不按 `user.status` 过滤，不使用 `trainingrating` 或 `userfavorite`。
-- `rated_at` 代表当前评分记录最近一次写入时间。表不保留评分修改历史，因此此作业的时间切分是“当前评分记录的更新时间切分”，不是严格历史回测。要做严格回测，需新增追加式评分事件表，或固定保存不可变评分快照并在评估时读取对应快照。
+- 迁移 `0007_personalratingevent.sql` 将存量当前评分作为迁移时的基线，之后评分事务追加不可变事件。`rated_at` 仍表示当前记录最近一次写入时间，严格回测使用事件表的 `recorded_at` 重建时点状态。迁移前的改分历史无法恢复，因此严格回测从迁移基线以后开始。
 - 推荐结果只落到现有 `recommendationitem`。不使用缺少主外键、批次和位置字段的旧 `recommendresult`。
 - 排序指标正例阈值默认为 `rating >= 4`，可通过 `--positive-threshold` 修改。Precision/Recall/NDCG 仅评估测试集里至少有一条正例、且在训练模型中有用户因子的用户；冷启动用户不计入 ALS 排序指标，并单独由用户覆盖率体现。
 
@@ -51,7 +51,7 @@ spark-submit --master "local[*]" `
 
 参数网格默认 2×2×2，共 8 次验证训练；之后还会拟合一次测试评估模型和一次生产模型。大数据场景成本约为 10 次 ALS 拟合，应按验证算力预算缩小网格。固定参数验证可省略 `--tune`，通过 `--rank`、`--max-iter`、`--reg-param` 设置。
 
-首次抽取要求提供唯一 `--snapshot-path`，保存有效评分、活跃用户、活跃电影、电影分类 Parquet 快照和来源质量统计 `quality.json`；MySQL 多个只读查询不是统一跨表事务，因此元数据始终标记 `cross_table_snapshot_atomic=false`。复跑时改用 `--input-snapshot <path>`，作业离线读取同一组 Parquet 和 `quality.json`，不再连接 MySQL；缺少质量文件的快照会失败，避免伪造原始质量计数。两者必须且只能提供一个。作业同时记录 UTC cutoffs、训练/验证/测试行数、质量统计、Spark 版本、参数、指标和批次 ID。cutoffs 可通过 `--train-cutoff`、`--valid-cutoff` 提供带时区 ISO 时间，用于复跑相同时间边界。自动 cutoff 使用 `rated_at` 的近似分位数。每次输出目录和 JSON 路径需唯一，脚本拒绝覆盖已有文件。
+首次抽取要求提供唯一 `--snapshot-path`，保存当前评分、评分事件、活跃用户、活跃电影、电影分类 Parquet 快照和来源质量统计 `quality.json`。MySQL 多个只读查询不是统一跨表事务，因此元数据标记 `cross_table_snapshot_atomic=false`；快照会固定这次完整抽取结果供原样回放。复跑时改用 `--input-snapshot <path>`，不再连接 MySQL。作业记录 UTC cutoffs、分区行数、质量、代码 SHA-256、Spark/Python 版本、在线和离线权重、参数、指标及产物路径。前向模式按评分事件时间点重建状态，自动 cutoff 使用事件时间分位数。
 
 使用已保存快照离线复跑：
 
@@ -67,9 +67,9 @@ spark-submit --master "local[*]" backend/jobs/als_recommender.py `
 
 排序评估比较 ALS、热门和固定 seed 的随机基线。三种方法使用相同候选集合：有效电影中有 ALS item factor 的电影；每个用户都排除训练/验证已评分电影。热门度只由训练+验证数据计算。指标包括 Precision@K、Recall@K、NDCG@K、该候选集合内的电影覆盖率、用户覆盖率和平均类别覆盖比例（每用户列表内不同类别数除以推荐电影数，截断到 1）。该类别指标是多样性代理量，不等同于标准列表内距离。ALS 测试用户只评估训练中出现的用户因子；冷启动用户不算排序指标用户分母，另报告覆盖率。类别信息来源于有效 `moviecategory`/`category`。
 
-离线 JSONL 为每个训练用户发布最多 Top-20 候选，按离线选出的 ALS/热门混合排序保留位置。在线 Worker 会读取该候选次序并过滤用户已评分项，再与当前有效热门池合并，依据当前评分的电影类型偏好做快速重排；默认在线权重是离线候选次序 0.75、热门次序 0.10、类型偏好 0.15，属于待实验验证的初始配置。无离线用户候选或列表不足时由热门榜补位。最终最多返回 Top-20；若候选池不足则可能少于 20。评分提交后的刷新不重训 ALS，离线 ALS 因子只在下一轮作业更新。
+离线 JSONL 为每个训练用户发布最多 Top-20 候选，并在同一批次发布按该训练快照计算的热门 Top-100。在线 Worker 读取这两个批次产物，过滤已评分和软删除电影，再按当前类型偏好和近期反馈重排，最多返回 Top-20。权重默认值仍需通过独立时间窗口验证。无用户候选时使用同一批次热门池。评分或显式反馈触发单用户快速刷新，不重训 ALS。
 
-JDBC 默认单分区读取。`--jdbc-partitions N` 使用 `personalratings.ratingid` 主键范围并行读取；该键单调且适合分片，但提高 N 会增加 MySQL 并发连接和负载。优先从只读副本读取；大规模训练优先保存 Parquet 快照后离线训练。`--shuffle-partitions` 和 `--als-blocks` 应按集群资源调整。ALS checkpoint 目录可用 `--checkpoint-dir` 配置；本地默认位于系统临时目录，集群必须指定 executor 可共同访问的 HDFS/对象存储兼容路径。
+JDBC 默认单分区读取。`--jdbc-partitions N` 使用 `personalratingevent.eventid` 主键范围并行读取；提高 N 会增加 MySQL 并发连接和负载。优先从只读副本读取；大规模训练优先保存 Parquet 快照后离线训练。`--shuffle-partitions` 和 `--als-blocks` 应按集群资源调整。ALS checkpoint 目录可用 `--checkpoint-dir` 配置；本地默认位于系统临时目录，集群必须指定 executor 可共同访问的 HDFS/对象存储兼容路径。
 
 ## 事务型 MySQL 发布
 
