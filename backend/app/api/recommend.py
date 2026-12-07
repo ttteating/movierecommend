@@ -6,10 +6,11 @@ import os
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from tortoise.expressions import Q
+from tortoise.transactions import in_transaction
 
 from app.auth import get_current_user
 from app.celery_app import celery_app
-from app.models import MovieCategory, MovieInfo, RecommendationEvent, RecommendationItem, User
+from app.models import MovieCategory, MovieInfo, PersonalRating, RecommendationEvent, RecommendationItem, User
 from app.rating_aggregation import enrich_rating_summaries
 from app.redis_cache import cache_delete, cache_get, cache_set, cache_set_checked
 
@@ -116,9 +117,50 @@ async def _filter_negative_feedback(user_id: int, result: dict) -> dict:
             days=int(os.getenv("RECOMMENDATION_FEEDBACK_LOOKBACK_DAYS", "90")),
         ),
     ).values_list("recommendation__movie_id", flat=True))
-    return {**result, "items": [
+    items = [
         item for item in result["items"] if item["movieid"] not in hidden_ids
+    ]
+    if result.get("request_id") and len(items) < 20:
+        items = await _fill_recommendation_slots(user_id, result["request_id"], items, hidden_ids)
+    return {**result, "items": [
+        {**item, "position": position} for position, item in enumerate(items[:20], 1)
     ]}
+
+
+async def _fill_recommendation_slots(user_id: int, request_id: str, items: list, hidden_ids: set) -> list:
+    """Persist popular substitutes in this batch so their events remain valid."""
+    async with in_transaction() as connection:
+        await User.filter(userid=user_id).using_db(connection).select_for_update().first()
+        # Read the batch again after locking: another request may have filled it.
+        rows = await RecommendationItem.filter(
+            user_id=user_id, request_id=request_id,
+        ).using_db(connection).order_by("position", "recommendationid").values("movie_id", "position")
+        batch_ids = {row["movie_id"] for row in rows}
+        rated_ids = set(await PersonalRating.filter(user_id=user_id).using_db(connection).values_list("movie_id", flat=True))
+        valid = await MovieInfo.filter(
+            movieid__in=batch_ids, deleted_at=None,
+        ).using_db(connection).values("movieid", "moviename", "picture")
+        movie_map = {row["movieid"]: row for row in valid}
+        item_map = {item["movieid"]: item for item in items}
+        visible = [item_map.get(row["movie_id"], {
+            **movie_map.get(row["movie_id"], {}),
+            "prediction_score": None, "recommendation_source": "popular_fallback",
+        }) for row in rows if row["movie_id"] in movie_map and row["movie_id"] not in hidden_ids
+            and row["movie_id"] not in rated_ids][:20]
+        candidates = await MovieInfo.filter(deleted_at=None).exclude(
+            movieid__in=list(batch_ids | hidden_ids | rated_ids),
+        ).using_db(connection).order_by("-web_numrating", "-averating", "movieid").limit(
+            max(20 - len(visible), 0),
+        ).values("movieid", "moviename", "picture") if len(visible) < 20 else []
+        next_position = max((row["position"] for row in rows), default=0)
+        for offset, movie in enumerate(candidates, 1):
+            await RecommendationItem.create(
+                user_id=user_id, request_id=request_id, movie_id=movie["movieid"],
+                position=next_position + offset, algorithm_version="feedback-popular-fallback-v1",
+                using_db=connection,
+            )
+            visible.append({**movie, "prediction_score": None, "recommendation_source": "popular_fallback"})
+        return visible
 
 
 @router.get("/result")
