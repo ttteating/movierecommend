@@ -143,6 +143,9 @@ const assert = (cond, msg) => {
   // 评论
   const posted = await Api.postComment(109487, '测试评论：诺兰的时空诗篇');
   assert(posted.code === 201 && posted.data.commentid > 0, '发布评论 201');
+  const pop = await Api.popularComments({ page: 1, page_size: 10 });
+  assert(pop.code === 200 && Array.isArray(pop.data.items), '热门影评接口(popular)');
+  assert(pop.data.items.every(c => typeof c.like_count === 'number'), '热门影评含点赞数 like_count');
   const cl = await Api.comments(109487, { page: 1, page_size: 20 });
   assert(cl.data.total >= 2 && cl.data.items[0].commentid === posted.data.commentid, '评论列表包含新评论（按时间倒序）');
   const liked = await Api.toggleCommentLike(posted.data.commentid);
