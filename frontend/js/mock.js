@@ -590,6 +590,32 @@
       return { code: 200, data: { items: items.slice((page - 1) * pageSize, page * pageSize), total, page, page_size: pageSize } };
     },
 
+    /* 热门影评：按点赞数降序(仿真 GET /api/comments/popular) */
+    popularComments: async function (params) {
+      await delay();
+      const page = Math.max(1, Number((params && params.page) || 1));
+      const pageSize = Math.min(100, Math.max(1, Number((params && params.page_size) || 20)));
+      const all = this._seedComments().filter(c => !c.deleted);
+      const likes = this._likes();
+      const me = window.Net.currentUserId();
+      const items = all.map(c => {
+        const u = users.find(x => x.userid === c.userid);
+        const m = ALL_MOVIES.find(x => x.movieid === c.movieid);
+        const likeCount = likes.filter(l => l.commentid === c.commentid && l.active).length;
+        return {
+          commentid: c.commentid, movieid: c.movieid,
+          moviename: m ? m.moviename : null, name_zh: m ? m.name_zh : null,
+          userid: c.userid, username: u ? u.username : '影迷',
+          avatar: u ? u.avatar : null, content: c.content,
+          moderation_status: c.moderation_status, created_at: c.created_at,
+          like_count: likeCount,
+          liked: likes.some(l => l.commentid === c.commentid && l.userid === me && l.active)
+        };
+      }).sort((a, b) => (b.like_count - a.like_count) || String(b.created_at).localeCompare(String(a.created_at)));
+      const total = items.length;
+      return { code: 200, data: { items: items.slice((page - 1) * pageSize, page * pageSize), total, page, page_size: pageSize } };
+    },
+
     postComment: async function (movieid, content) {
       await delay();
       const v = String(content || '').trim();
@@ -862,6 +888,109 @@
       fb.resolved_at = status === 'resolved' ? new Date().toISOString() : null;
       LS.set('feedback', all);
       return { code: 200, msg: '反馈状态已更新', data: { feedbackid: fb.feedbackid, status: fb.status } };
+    },
+
+    /* ---------- 管理员:举报审核 / 用户管理 / 账号管理 / 日志(演示) ---------- */
+    adminReportsList: async function (params) {
+      await delay();
+      const page = Math.max(1, Number((params && params.page) || 1));
+      const pageSize = Math.min(100, Math.max(1, Number((params && params.page_size) || 20)));
+      let list = LS.get('reports', []);
+      if (params && params.status) list = list.filter(r => r.status === params.status);
+      list = list.slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+      const total = list.length;
+      return { code: 200, data: { items: list.slice((page - 1) * pageSize, page * pageSize), total, page, page_size: pageSize } };
+    },
+    adminReportDecide: async function (reportid, status) {
+      await delay();
+      const all = LS.get('reports', []);
+      const r = all.find(x => x.reportid === Number(reportid));
+      if (!r) throw { status: 404, detail: '举报不存在' };
+      r.status = status;
+      r.handled_at = new Date().toISOString();
+      LS.set('reports', all);
+      const comments = this._seedComments();
+      const c = comments.find(x => x.commentid === r.comment_id);
+      if (c) {
+        c.moderation_status = status === 'accepted' ? 'hidden' : 'published';
+        LS.set('comments_seed_extra', comments);
+      }
+      return { code: 200, msg: '举报处理完成', data: { status, comment_status: status === 'accepted' ? 'hidden' : 'published' } };
+    },
+    adminDeleteComment: async function (commentid) {
+      await delay();
+      const comments = this._seedComments();
+      const c = comments.find(x => x.commentid === Number(commentid));
+      if (!c) throw { status: 404, detail: '评论不存在或已删除' };
+      c.deleted = true;
+      LS.set('comments_seed_extra', comments);
+      return { code: 200, msg: '评论已软删除' };
+    },
+    adminUsersList: async function (params) {
+      await delay();
+      const page = Math.max(1, Number((params && params.page) || 1));
+      const pageSize = Math.min(100, Math.max(1, Number((params && params.page_size) || 20)));
+      let list = users.slice().sort((a, b) => b.userid - a.userid);
+      if (params && params.status) list = list.filter(u => u.status === params.status);
+      const total = list.length;
+      return { code: 200, data: { items: list.slice((page - 1) * pageSize, page * pageSize), total, page, page_size: pageSize } };
+    },
+    adminUserUpdateStatus: async function (userid, status) {
+      await delay();
+      const u = users.find(x => x.userid === Number(userid));
+      if (!u) throw { status: 404, detail: '用户不存在或已删除' };
+      u.status = status;
+      return { code: 200, msg: '用户状态已更新', data: { userid: u.userid, status: u.status } };
+    },
+    adminUserDelete: async function (userid) {
+      await delay();
+      const idx = users.findIndex(x => x.userid === Number(userid));
+      if (idx < 0) throw { status: 404, detail: '用户不存在或已删除' };
+      users.splice(idx, 1);
+      return { code: 200, msg: '用户已软删除' };
+    },
+    adminAccountsList: async function (params) {
+      await delay();
+      const page = Math.max(1, Number((params && params.page) || 1));
+      const pageSize = Math.min(100, Math.max(1, Number((params && params.page_size) || 20)));
+      const list = (LS.get('admins', null) || []).filter(a => !a.deleted).slice().sort((a, b) => b.adminid - a.adminid);
+      const total = list.length;
+      return { code: 200, data: { items: list.slice((page - 1) * pageSize, page * pageSize), total, page, page_size: pageSize } };
+    },
+    adminAccountCreate: async function (payload) {
+      await delay();
+      const admins = LS.get('admins', null) || [];
+      if (admins.find(a => a.username === payload.username && !a.deleted)) throw { status: 409, detail: '管理员账号已存在' };
+      const na = { adminid: admins.length ? Math.max(...admins.map(a => a.adminid)) + 1 : 1, username: payload.username, password: payload.password, role: payload.role || 'admin', status: 'active', created_at: new Date().toISOString() };
+      admins.push(na);
+      LS.set('admins', admins);
+      return { code: 201, data: { adminid: na.adminid, username: na.username, role: na.role, status: na.status } };
+    },
+    adminAccountUpdate: async function (adminid, payload) {
+      await delay();
+      const admins = LS.get('admins', null) || [];
+      const a = admins.find(x => x.adminid === Number(adminid));
+      if (!a) throw { status: 404, detail: '管理员不存在或已删除' };
+      Object.assign(a, payload);
+      LS.set('admins', admins);
+      return { code: 200, msg: '管理员账号已更新' };
+    },
+    adminAccountDelete: async function (adminid) {
+      await delay();
+      const admins = LS.get('admins', null) || [];
+      const a = admins.find(x => x.adminid === Number(adminid));
+      if (!a) throw { status: 404, detail: '管理员不存在或已删除' };
+      a.deleted = true;
+      LS.set('admins', admins);
+      return { code: 200, msg: '管理员已软删除' };
+    },
+    adminAuditLogs: async function (params) {
+      await delay();
+      const page = Math.max(1, Number((params && params.page) || 1));
+      const pageSize = Math.min(100, Math.max(1, Number((params && params.page_size) || 20)));
+      const logs = LS.get('admin_logs', []);
+      const total = logs.length;
+      return { code: 200, data: { items: logs.slice((page - 1) * pageSize, page * pageSize), total, page, page_size: pageSize } };
     },
 
     /* 工具 */

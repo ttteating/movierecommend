@@ -30,16 +30,22 @@
       if (t) localStorage.setItem('mrz_refresh_token', t);
       else localStorage.removeItem('mrz_refresh_token');
     },
-    /* ---------- 管理员会话（独立于普通用户） ---------- */
-    adminToken() { return localStorage.getItem('mrz_admin_token') || null; },
+    /* ---------- 管理员会话(独立于普通用户;存 sessionStorage:关闭页面即下线,重新打开需重新登录) ---------- */
+    adminToken() {
+      try { return sessionStorage.getItem('mrz_admin_token') || null; } catch (e) { return null; }
+    },
     setAdminToken(t) {
-      if (t) localStorage.setItem('mrz_admin_token', t);
-      else localStorage.removeItem('mrz_admin_token');
+      try {
+        if (t) sessionStorage.setItem('mrz_admin_token', t);
+        else sessionStorage.removeItem('mrz_admin_token');
+      } catch (e) { /* noop */ }
     },
     adminUser() {
-      try { return JSON.parse(localStorage.getItem('mrz_admin_user') || 'null'); } catch (e) { return null; }
+      try { return JSON.parse(sessionStorage.getItem('mrz_admin_user') || 'null'); } catch (e) { return null; }
     },
-    setAdminUser(u) { localStorage.setItem('mrz_admin_user', JSON.stringify(u || null)); },
+    setAdminUser(u) {
+      try { sessionStorage.setItem('mrz_admin_user', JSON.stringify(u || null)); } catch (e) { /* noop */ }
+    },
     clearAdminSession() {
       this.setAdminToken(null);
       this.setAdminUser(null);
@@ -85,6 +91,17 @@
     setCurrentUser(u) { localStorage.setItem('mrz_user', JSON.stringify(u || null)); },
 
     isLoggedIn() { return !!this.token(); },
+
+    /* ---------- 活跃时间（超过 1 小时未刷新需重新登录） ---------- */
+    touchActivity() {
+      try { localStorage.setItem('mrz_last_active', String(Date.now())); } catch (e) { /* noop */ }
+    },
+    lastActivity() {
+      try { return Number(localStorage.getItem('mrz_last_active') || 0); } catch (e) { return 0; }
+    },
+    expiredByInactivity(maxMs) {
+      return this.isLoggedIn() && (Date.now() - this.lastActivity()) > maxMs;
+    },
 
     /* 清空本地会话（退出/失效） */
     clearSession() {
@@ -134,6 +151,7 @@
         if (res.status === 401 && this.token()) err.sessionExpired = true;
         throw err;
       }
+      this.touchActivity();
       return data;
     },
 
@@ -368,6 +386,14 @@
       return this.call(() => Net.get('/api/comments/movies/' + encodeURIComponent(movieid) + '/comments?' + qs.toString()),
         () => window.MockSvc.comments(movieid, params || {}));
     },
+    /* 热门影评：按有效点赞数排序(GET /api/comments/popular) */
+    popularComments: function (params) {
+      const qs = new URLSearchParams();
+      if (params && params.page) qs.set('page', params.page);
+      if (params && params.page_size) qs.set('page_size', params.page_size);
+      return this.call(() => Net.get('/api/comments/popular?' + qs.toString()),
+        () => window.MockSvc.popularComments(params || {}));
+    },
     postComment: function (movieid, content) {
       return this.call(() => Net.post('/api/comments', { movieid, content }), () => window.MockSvc.postComment(movieid, content));
     },
@@ -491,6 +517,69 @@
     feedbackResolve: function (feedbackid, status) {
       if (Net.mode === 'mock') return window.MockSvc.adminFeedbackResolve(feedbackid, status);
       return Net.adminRaw('/api/feedback/admin/' + encodeURIComponent(feedbackid), { method: 'PUT', body: { status } });
+    },
+    /* 举报审核 */
+    reportsList: function (params) {
+      const qs = new URLSearchParams();
+      if (params && params.status) qs.set('status', params.status);
+      if (params && params.page) qs.set('page', params.page);
+      if (params && params.page_size) qs.set('page_size', params.page_size);
+      if (Net.mode === 'mock') return window.MockSvc.adminReportsList(params || {});
+      return Net.adminRaw('/api/comments/admin/reports?' + qs.toString());
+    },
+    reportDecide: function (reportid, reportStatus) {
+      if (Net.mode === 'mock') return window.MockSvc.adminReportDecide(reportid, reportStatus);
+      return Net.adminRaw('/api/comments/admin/reports/' + encodeURIComponent(reportid), { method: 'PUT', body: { status: reportStatus } });
+    },
+    adminDeleteComment: function (commentid) {
+      if (Net.mode === 'mock') return window.MockSvc.adminDeleteComment(commentid);
+      return Net.adminRaw('/api/comments/admin/' + encodeURIComponent(commentid), { method: 'DELETE' });
+    },
+    /* 用户管理(超级管理员) */
+    usersList: function (params) {
+      const qs = new URLSearchParams();
+      if (params && params.status) qs.set('status', params.status);
+      if (params && params.page) qs.set('page', params.page);
+      if (params && params.page_size) qs.set('page_size', params.page_size);
+      if (Net.mode === 'mock') return window.MockSvc.adminUsersList(params || {});
+      return Net.adminRaw('/api/admin/users?' + qs.toString());
+    },
+    userUpdateStatus: function (userid, userStatus) {
+      if (Net.mode === 'mock') return window.MockSvc.adminUserUpdateStatus(userid, userStatus);
+      return Net.adminRaw('/api/admin/users/' + encodeURIComponent(userid), { method: 'PUT', body: { status: userStatus } });
+    },
+    userDelete: function (userid) {
+      if (Net.mode === 'mock') return window.MockSvc.adminUserDelete(userid);
+      return Net.adminRaw('/api/admin/users/' + encodeURIComponent(userid), { method: 'DELETE' });
+    },
+    /* 管理员账号管理(超级管理员) */
+    accountsList: function (params) {
+      const qs = new URLSearchParams();
+      if (params && params.page) qs.set('page', params.page);
+      if (params && params.page_size) qs.set('page_size', params.page_size);
+      if (Net.mode === 'mock') return window.MockSvc.adminAccountsList(params || {});
+      return Net.adminRaw('/api/admin/accounts?' + qs.toString());
+    },
+    accountCreate: function (payload) {
+      if (Net.mode === 'mock') return window.MockSvc.adminAccountCreate(payload);
+      return Net.adminRaw('/api/admin/accounts', { method: 'POST', body: payload });
+    },
+    accountUpdate: function (adminid, payload) {
+      if (Net.mode === 'mock') return window.MockSvc.adminAccountUpdate(adminid, payload);
+      return Net.adminRaw('/api/admin/accounts/' + encodeURIComponent(adminid), { method: 'PUT', body: payload });
+    },
+    accountDelete: function (adminid) {
+      if (Net.mode === 'mock') return window.MockSvc.adminAccountDelete(adminid);
+      return Net.adminRaw('/api/admin/accounts/' + encodeURIComponent(adminid), { method: 'DELETE' });
+    },
+    /* 操作日志 */
+    auditLogs: function (params) {
+      const qs = new URLSearchParams();
+      if (params && params.page) qs.set('page', params.page);
+      if (params && params.page_size) qs.set('page_size', params.page_size);
+      if (params && params.action) qs.set('action', params.action);
+      if (Net.mode === 'mock') return window.MockSvc.adminAuditLogs(params || {});
+      return Net.adminRaw('/api/admin/audit/logs?' + qs.toString());
     }
   };
 
