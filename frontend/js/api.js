@@ -30,16 +30,22 @@
       if (t) localStorage.setItem('mrz_refresh_token', t);
       else localStorage.removeItem('mrz_refresh_token');
     },
-    /* ---------- 管理员会话（独立于普通用户） ---------- */
-    adminToken() { return localStorage.getItem('mrz_admin_token') || null; },
+    /* ---------- 管理员会话(独立于普通用户;存 sessionStorage:关闭页面即下线,重新打开需重新登录) ---------- */
+    adminToken() {
+      try { return sessionStorage.getItem('mrz_admin_token') || null; } catch (e) { return null; }
+    },
     setAdminToken(t) {
-      if (t) localStorage.setItem('mrz_admin_token', t);
-      else localStorage.removeItem('mrz_admin_token');
+      try {
+        if (t) sessionStorage.setItem('mrz_admin_token', t);
+        else sessionStorage.removeItem('mrz_admin_token');
+      } catch (e) { /* noop */ }
     },
     adminUser() {
-      try { return JSON.parse(localStorage.getItem('mrz_admin_user') || 'null'); } catch (e) { return null; }
+      try { return JSON.parse(sessionStorage.getItem('mrz_admin_user') || 'null'); } catch (e) { return null; }
     },
-    setAdminUser(u) { localStorage.setItem('mrz_admin_user', JSON.stringify(u || null)); },
+    setAdminUser(u) {
+      try { sessionStorage.setItem('mrz_admin_user', JSON.stringify(u || null)); } catch (e) { /* noop */ }
+    },
     clearAdminSession() {
       this.setAdminToken(null);
       this.setAdminUser(null);
