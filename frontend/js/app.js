@@ -2071,64 +2071,94 @@
       const me = Net.currentUser();
       const myId = me ? Number(me.userid) : 0;
 
+      /* 缓存键与读写(sessionStorage,本会话内秒开,后台静默刷新) */
+      const cacheKey = (page) => 'mrz_reviews_' + (mode === 'popular' ? 'pop' : 'm' + selectedMovie.movieid) + '_p' + page;
+      const readCache = (page) => {
+        try {
+          const v = JSON.parse(sessionStorage.getItem(cacheKey(page)) || 'null');
+          return (v && Array.isArray(v.items)) ? v : null;
+        } catch (e) { return null; }
+      };
+      const writeCache = (page, payload) => {
+        try { sessionStorage.setItem(cacheKey(page), JSON.stringify(payload)); } catch (e) { /* noop */ }
+      };
+
       /* 渲染评论列表(带点赞/删除/举报交互) */
-      const renderComments = async (page) => {
+      const paintComments = (items, total, page, fromCache) => {
         const hint = document.getElementById('reviewsModeHint');
-        list.innerHTML = '<div class="sk-line w80"></div><div class="sk-line w60"></div>'.repeat(3);
+        hint.innerHTML = (mode === 'popular'
+          ? `🔥 全站热门影评 · 共 <b>${total}</b> 条(按点赞数排序)`
+          : `🎬 《${UI.esc(selectedMovie ? selectedMovie.label : '')}》的评论 · 共 <b>${total}</b> 条`)
+          + (fromCache ? ' <span class="ci-cache-note">· 已缓存,正在后台刷新…</span>' : '');
+        list.innerHTML = items.length
+          ? items.map(c => this.commentItemHtml(c, myId, true)).join('')
+          : '<div class="rail-empty">暂无评论,去电影详情页写第一条短评吧</div>';
+        list.querySelectorAll('.comment-item').forEach(item => {
+          const id = Number(item.dataset.id);
+          const movie = item.dataset.movie;
+          item.addEventListener('click', e => {
+            if (e.target.closest('[data-act]') || e.target.closest('.ci-movie-link')) return;
+            if (movie) location.hash = '#/movie/' + movie;
+          });
+          item.querySelector('[data-act="like"]').addEventListener('click', async e => {
+            e.stopPropagation();
+            if (!this.requireAuth()) return;
+            try {
+              const r = await Api.toggleCommentLike(id);
+              UI.toast((r && r.data && r.data.liked) ? '已点赞 👍' : '已取消点赞');
+              renderComments(page, true);
+            } catch (err) {
+              UI.toast(err.detail || '操作失败', 'warn');
+            }
+          });
+          const delBtn = item.querySelector('[data-act="delete"]');
+          if (delBtn) delBtn.addEventListener('click', async e => {
+            e.stopPropagation();
+            if (!window.confirm('确定删除这条评论吗？')) return;
+            try {
+              await Api.deleteComment(id);
+              UI.toast('评论已删除', 'ok');
+              renderComments(page, true);
+            } catch (err) {
+              UI.toast(err.detail || '删除失败', 'warn');
+            }
+          });
+          const repBtn = item.querySelector('[data-act="report"]');
+          if (repBtn) repBtn.addEventListener('click', e => {
+            e.stopPropagation();
+            this.openReportModal(id);
+          });
+        });
+        this.renderPager('reviewsPager', total, 10, page, p => {
+          renderComments(p);
+          UI.scrollTop('smooth');
+        });
+      };
+
+      const renderComments = async (page, forceRefresh) => {
+        const cached = forceRefresh ? null : readCache(page);
+        if (cached) {
+          /* 先用缓存秒开,再后台静默刷新 */
+          paintComments(cached.items, cached.total, page, true);
+        } else {
+          list.innerHTML = '<div class="sk-line w80"></div><div class="sk-line w60"></div>'.repeat(2);
+        }
         try {
           const res = mode === 'popular'
             ? await Api.popularComments({ page, page_size: 10 })
             : await Api.comments(selectedMovie.movieid, { page, page_size: 10 });
           const items = (res.data && res.data.items) || [];
           const total = (res.data && res.data.total) || 0;
-          hint.innerHTML = mode === 'popular'
-            ? `🔥 全站热门影评 · 共 <b>${total}</b> 条(按点赞数排序)`
-            : `🎬 《${UI.esc(selectedMovie.label)}》的评论 · 共 <b>${total}</b> 条`;
-          list.innerHTML = items.length
-            ? items.map(c => this.commentItemHtml(c, myId, true)).join('')
-            : '<div class="rail-empty">暂无评论,去电影详情页写第一条短评吧</div>';
-          list.querySelectorAll('.comment-item').forEach(item => {
-            const id = Number(item.dataset.id);
-            const movie = item.dataset.movie;
-            item.addEventListener('click', e => {
-              if (e.target.closest('[data-act]') || e.target.closest('.ci-movie-link')) return;
-              if (movie) location.hash = '#/movie/' + movie;
-            });
-            item.querySelector('[data-act="like"]').addEventListener('click', async e => {
-              e.stopPropagation();
-              if (!this.requireAuth()) return;
-              try {
-                const r = await Api.toggleCommentLike(id);
-                UI.toast((r && r.data && r.data.liked) ? '已点赞 👍' : '已取消点赞');
-                renderComments(page);
-              } catch (err) {
-                UI.toast(err.detail || '操作失败', 'warn');
-              }
-            });
-            const delBtn = item.querySelector('[data-act="delete"]');
-            if (delBtn) delBtn.addEventListener('click', async e => {
-              e.stopPropagation();
-              if (!window.confirm('确定删除这条评论吗？')) return;
-              try {
-                await Api.deleteComment(id);
-                UI.toast('评论已删除', 'ok');
-                renderComments(page);
-              } catch (err) {
-                UI.toast(err.detail || '删除失败', 'warn');
-              }
-            });
-            const repBtn = item.querySelector('[data-act="report"]');
-            if (repBtn) repBtn.addEventListener('click', e => {
-              e.stopPropagation();
-              this.openReportModal(id);
-            });
-          });
-          this.renderPager('reviewsPager', total, 10, page, p => {
-            renderComments(p);
-            UI.scrollTop('smooth');
-          });
+          writeCache(page, { items, total });
+          paintComments(items, total, page, false);
         } catch (e) {
-          list.innerHTML = `<div class="state-box"><div class="state-ico">⚠️</div><div class="state-title">评论加载失败</div><div class="state-sub">${UI.esc(e.detail || '')}</div></div>`;
+          if (cached) {
+            /* 后台刷新失败:保留缓存内容,提示离线 */
+            const hint = document.getElementById('reviewsModeHint');
+            hint.innerHTML += ' <span class="ci-cache-note">· 刷新失败,展示缓存内容</span>';
+          } else {
+            list.innerHTML = `<div class="state-box"><div class="state-ico">⚠️</div><div class="state-title">评论加载失败</div><div class="state-sub">${UI.esc(e.detail || '')}</div></div>`;
+          }
         }
       };
 
@@ -2581,12 +2611,12 @@
       const isSuper = admin.role === 'superadmin';
       const tabs = [
         { key: 'movie', label: '📤 上传电影' },
-        { key: 'feedback', label: '📮 反馈处理' },
+        { key: 'feedback', label: '📮 反馈处理', adminOnly: true },
         { key: 'reports', label: '🚨 举报审核' },
         { key: 'users', label: '👥 用户管理', super: true },
         { key: 'accounts', label: '🛡 管理员账号', super: true },
         { key: 'logs', label: '📜 操作日志', super: true }
-      ].filter(t => !t.super || isSuper);
+      ].filter(t => (t.super ? isSuper : true) && (t.adminOnly ? !isSuper : true));
       body.innerHTML = `
         <div class="admin-topbar">
           <span class="admin-who">当前管理员:<b>${UI.esc(admin.username)}</b>(${isSuper ? '超级管理员' : '管理员'})</span>
