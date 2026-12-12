@@ -77,6 +77,7 @@ async def _recommendation_result(user_id: int):
         request_id=latest.request_id, user_id=user_id,
     ).order_by("position").values(
         "movie_id", "position", "prediction_score", "algorithm_version",
+        "recommendation_source",
     )
     movie_rows = await MovieInfo.filter(
         movieid__in=[row["movie_id"] for row in rows], deleted_at=None,
