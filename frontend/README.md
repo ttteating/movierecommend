@@ -18,7 +18,7 @@ Open `http://127.0.0.1:8001`. Set `API_BASE_URL` and `DATA_MODE` in `js/config.j
 - **评分**：严格按后端 `RatingSubmit` 校验 —— 1-5 整数。所有评分入口（详情页评价条、打分页、快速连评、卡片快捷评分）都提供 **1~5 星一键档位按钮**（很差/较差/还行/推荐/力荐），也保留星级点选；提交后提示 `recommendation_refresh_queued` 状态。
 - **分类**：分类胶囊与筛选弹层使用真实接口 `GET /api/movies/categories`（不再假设固定 ID）；详情页类型标签使用电影详情中的 `categories` 关联。
 - **评论**：详情页热门影评对接 `GET /api/comments/movies/{id}/comments`、`POST /api/comments`、`POST /api/comments/{id}/like`、`DELETE /api/comments/{id}`、`POST /api/comments/{id}/reports`（含举报原因选择）。
-- **推荐**：生成接口返回 202 + `task_id`，前端在 Spark 三步动效中轮询 `GET /api/recommend/task/{task_id}` 直到 SUCCESS/FAILURE，再读取 `GET /api/recommend/result`；列表项展示 `recommendation_source`（ALS 个性化/热门补位/历史推荐）与 0-1 `prediction_score`（本列表排序分，不是概率或电影评分）；曝光/点击/不感兴趣通过 `POST /api/recommend/event` 上报。
+- **推荐**：普通推荐生成接口返回 202 + `task_id`，前端轮询 `GET /api/recommend/task/{task_id}`；“换一批”会异步触发全量 ALS 训练，训练完成后为当前用户生成新批次，并排除当前批次电影。任务失败时保留原推荐列表。列表项展示 `recommendation_source`（ALS 个性化/热门补位/历史推荐）与 0-1 `prediction_score`（本列表排序分，不是概率或电影评分）；曝光/点击/不感兴趣通过 `POST /api/recommend/event` 上报。
 - **相似电影**：详情页“喜欢这部电影的人也喜欢”对接 `GET /api/recommend/similar/{movieid}`。
 - **管理员**：管理后台页（页脚「🛠 管理后台」入口）对接 `POST /api/admin/login`、`GET /api/admin/me`、`POST /api/admin/logout`、`POST /api/admin/register`（`X-Admin-Bootstrap-Token` 首次初始化），电影管理写接口 `POST/PUT/DELETE /api/movies` 与分类接口。
 - **反馈**：搜索无结果时可向管理员反馈缺失影片 —— `POST /api/feedback`（用户）、`GET /api/feedback/me`（用户）、`GET /api/feedback/admin/list`（管理员）、`PUT /api/feedback/admin/{id}`（管理员处理）。数据库表 `moviefeedback` 由 `backend/migrations/0006_moviefeedback.sql` 创建。
@@ -46,7 +46,7 @@ Open `http://127.0.0.1:8001`. Set `API_BASE_URL` and `DATA_MODE` in `js/config.j
 
 The recommendation page displays up to 20 results, ordered by `position`. Each result includes its movie details, source (`als_rerank`, `popular_fallback`, or `legacy`) and, for current batches, a 0-1 list ranking score. The score is not a movie rating, probability, or cross-list quality measure.
 
-The backend trains ALS offline and publishes candidate JSONL. Celery reads those candidates to refresh a user's result after rating submission, combines their offline order with current rating genre preferences and a popularity list, and writes the result to MySQL and Redis. This refresh does not train ALS in the request path. See [recommendation-worker.md](../docs/recommendation-worker.md) and [api_contract.md](../backend/app/api/api_contract.md) for the current contracts.
+The backend trains ALS offline and publishes candidate JSONL. Celery reads those candidates to refresh a user's result after rating submission, combines their offline order with current rating genre preferences and a popularity list, and writes the result to MySQL and Redis. This rating refresh does not train ALS. The recommendation page's “换一批” action queues a full ALS training run and then publishes a new list for that user. See [recommendation-worker.md](../docs/recommendation-worker.md) and [api_contract.md](../backend/app/api/api_contract.md) for the current contracts.
 
 ## Verification
 

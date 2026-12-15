@@ -411,6 +411,13 @@
     generateRecommend: function () {
       return this.call(() => Net.post('/api/recommend/generate', {}), () => window.MockSvc.generateRecommend());
     },
+    regenerateRecommendWithAls: function (excludeRequestId) {
+      const payload = excludeRequestId ? { exclude_request_id: excludeRequestId } : {};
+      return this.call(
+        () => Net.post('/api/recommend/regenerate-als', payload),
+        () => window.MockSvc.generateRecommend()
+      );
+    },
     recommendResult: function () {
       return this.call(() => Net.get('/api/recommend/result'), () => window.MockSvc.recommendResult());
     },

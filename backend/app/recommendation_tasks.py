@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -14,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 import asyncmy
+from redis import Redis
 
 from app.celery_app import celery_app
 from app.database import DATABASE_URL, close_db, init_db
@@ -30,6 +32,8 @@ PROFILE_RANK_WEIGHT = float(os.getenv("RECOMMENDATION_PROFILE_RANK_WEIGHT", "0.1
 CLICK_BOOST = float(os.getenv("RECOMMENDATION_CLICK_BOOST", "0.10"))
 FEEDBACK_LOOKBACK_DAYS = int(os.getenv("RECOMMENDATION_FEEDBACK_LOOKBACK_DAYS", "90"))
 EXPECTED_DATABASE = os.getenv("RECOMMENDATION_EXPECTED_DATABASE", "movierecommend_new")
+ALS_TRAIN_LOCK_KEY = os.getenv("ALS_TRAIN_LOCK_KEY", "recommendation:als-training-lock")
+ALS_REGEN_ACTIVE_KEY = "recommendation:als-regeneration-active"
 
 RANK_WEIGHTS = (OFFLINE_RANK_WEIGHT, POPULARITY_RANK_WEIGHT, PROFILE_RANK_WEIGHT)
 if not all(math.isfinite(weight) and weight >= 0 for weight in RANK_WEIGHTS):
@@ -106,6 +110,91 @@ def feedback_adjusted_score(score: float, event_types: set[str]) -> float | None
     if "not_interested" in event_types:
         return None
     return min(1.0, score + CLICK_BOOST) if "click" in event_types else score
+
+
+class AlsTrainingInProgress(RuntimeError):
+    """Raised when another worker already owns the global ALS training lock."""
+
+
+@contextmanager
+def _als_training_lock(*, blocking: bool):
+    timeout = int(os.getenv("ALS_TRAIN_TIMEOUT_SECONDS", "14400")) + 600
+    client = Redis.from_url(os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"))
+    lock = client.lock(
+        ALS_TRAIN_LOCK_KEY,
+        timeout=timeout,
+        blocking_timeout=timeout if blocking else 0,
+    )
+    acquired = False
+    try:
+        acquired = lock.acquire(blocking=blocking)
+        if not acquired:
+            raise AlsTrainingInProgress("An ALS training job is already running")
+        yield
+    finally:
+        if acquired:
+            try:
+                lock.release()
+            except Exception:
+                LOG.exception("als_training_lock_release_failed")
+        client.close()
+
+
+def _run_als_training() -> dict:
+    """Run the existing full ALS job and validate its newly published manifest."""
+    project_root = Path(__file__).resolve().parents[2]
+    job_path = project_root / "backend" / "jobs" / "als_recommender.py"
+    publish_root = Path(os.environ["ALS_RECOMMENDATION_ROOT"]).resolve()
+    run_id = uuid4().hex
+    run_root = publish_root / "runs" / run_id
+    snapshot_root = run_root / "snapshot"
+    snapshot_root.mkdir(parents=True, exist_ok=False)
+    timeout = int(os.getenv("ALS_TRAIN_TIMEOUT_SECONDS", "14400"))
+    command = [
+        sys.executable,
+        str(job_path),
+        "--snapshot-path", str(snapshot_root),
+        "--model-path", str(run_root / "model"),
+        "--metadata-path", str(run_root / "metadata.json"),
+        "--split-mode", "rated_at",
+        "--allow-random-bootstrap",
+        "--batch-id", run_id,
+        "--jsonl-recommendations-root", str(publish_root),
+    ]
+    subprocess.run(command, cwd=project_root, check=True, timeout=timeout)
+    manifest_path = publish_root / "latest.json"
+    with manifest_path.open("r", encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    if manifest.get("format") != "jsonl-v2" or manifest.get("batch_id") != run_id:
+        raise RuntimeError("ALS job did not publish a valid manifest for this run")
+    metadata_path = Path(manifest["metadata_path"])
+    hot_pool_path = Path(manifest["hot_pool_path"])
+    if not metadata_path.is_file() or not hot_pool_path.is_file():
+        raise RuntimeError("ALS manifest references an incomplete batch")
+    LOG.info("als_candidates_published batch_id=%s run_id=%s", run_id, run_id)
+    return {
+        "batch_id": run_id,
+        "users_dir": manifest["users_dir"],
+        "snapshot_path": str(snapshot_root),
+        "model_path": str(run_root / "model"),
+        "metadata_path": str(metadata_path),
+    }
+
+
+def _release_als_regeneration_reservation(request_id: str) -> None:
+    client = Redis.from_url(os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"))
+    try:
+        client.eval(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+            "return redis.call('del', KEYS[1]) else return 0 end",
+            1,
+            ALS_REGEN_ACTIVE_KEY,
+            request_id,
+        )
+    except Exception:
+        LOG.exception("als_regeneration_reservation_release_failed request_id=%s", request_id)
+    finally:
+        client.close()
 
 
 async def _build_response(user_id: int, request_id: str, rows: list[dict]) -> dict:
@@ -187,7 +276,11 @@ async def _insert_recommendation_rows(records: list[RecommendationItem]) -> None
         connection.close()
 
 
-async def _generate(user_id: int, request_id: str) -> dict:
+async def _generate(
+    user_id: int,
+    request_id: str,
+    exclude_request_id: str | None = None,
+) -> dict:
     _assert_recommendation_database()
     await init_db()
     try:
@@ -198,6 +291,7 @@ async def _generate(user_id: int, request_id: str) -> dict:
                 f"recommendation:{user_id}:latest", response, ttl=CACHE_TTL
             )
             return {"request_id": request_id, "count": len(response["items"]),
+                    "items": response["items"],
                     "reused": True, "cache_written": cache_written}
 
         user = await User.get_or_none(userid=user_id, deleted_at=None)
@@ -205,6 +299,12 @@ async def _generate(user_id: int, request_id: str) -> dict:
             raise ValueError("Cannot generate recommendations for a missing or deleted user")
         ratings = await PersonalRating.filter(user_id=user_id).select_related("movie").all()
         seen = {int(rating.movie_id) for rating in ratings}
+        if exclude_request_id:
+            previous_movie_ids = await RecommendationItem.filter(
+                user_id=user_id,
+                request_id=exclude_request_id,
+            ).values_list("movie_id", flat=True)
+            seen.update(int(movie_id) for movie_id in previous_movie_ids)
         genre_totals: dict[str, list[float]] = {}
         for rating in ratings:
             if rating.movie.deleted_at is not None:
@@ -392,7 +492,8 @@ async def _generate(user_id: int, request_id: str) -> dict:
             "recommendation_published request_id=%s user_id=%s items=%s algorithm=%s cache_written=%s hot_pool_available=%s",
             request_id, user_id, len(candidates), RANKING_VERSION, cache_written, hot_pool_available,
         )
-        return {"request_id": request_id, "count": len(candidates), "reused": False,
+        return {"request_id": request_id, "count": len(candidates), "items": response_items,
+                "reused": False,
                 "cache_written": cache_written, "hot_pool_available": hot_pool_available}
     finally:
         try:
@@ -440,45 +541,36 @@ def refresh_user_recommendations_task(self, user_id: int, request_id: str) -> di
 )
 def train_als_candidates_task(self) -> dict:
     """Train from a replayable snapshot before publishing a completed batch."""
-    project_root = Path(__file__).resolve().parents[2]
-    job_path = project_root / "backend" / "jobs" / "als_recommender.py"
-    publish_root = Path(os.environ["ALS_RECOMMENDATION_ROOT"]).resolve()
-    run_id = uuid4().hex
-    run_root = publish_root / "runs" / run_id
-    snapshot_root = run_root / "snapshot"
-    snapshot_root.mkdir(parents=True, exist_ok=False)
-    timeout = int(os.getenv("ALS_TRAIN_TIMEOUT_SECONDS", "14400"))
-    command = [
-        sys.executable,
-        str(job_path),
-        "--snapshot-path", str(snapshot_root),
-        "--model-path", str(run_root / "model"),
-        "--metadata-path", str(run_root / "metadata.json"),
-        "--split-mode", "rated_at",
-        "--allow-random-bootstrap",
-        "--batch-id", run_id,
-        "--jsonl-recommendations-root",
-        str(publish_root),
-    ]
-    subprocess.run(
-        command,
-        cwd=project_root,
-        check=True,
-        timeout=timeout,
-    )
-    manifest_path = publish_root / "latest.json"
-    with manifest_path.open("r", encoding="utf-8") as stream:
-        manifest = json.load(stream)
-    if manifest.get("format") != "jsonl-v2" or not manifest.get("batch_id"):
-        raise RuntimeError("ALS job completed without publishing a valid JSONL manifest")
-    if manifest["batch_id"] != run_id:
-        raise RuntimeError("ALS job did not publish this run, likely because its recommendation output was empty")
-    metadata_path = Path(manifest["metadata_path"])
-    if not metadata_path.is_file() or not Path(manifest["hot_pool_path"]).is_file():
-        raise RuntimeError("ALS manifest references an incomplete batch")
-    LOG.info("als_candidates_published batch_id=%s run_id=%s", manifest["batch_id"], run_id)
-    return {
-        "batch_id": manifest["batch_id"], "users_dir": manifest["users_dir"],
-        "snapshot_path": str(snapshot_root), "model_path": str(run_root / "model"),
-        "metadata_path": str(metadata_path),
-    }
+    try:
+        with _als_training_lock(blocking=False):
+            return _run_als_training()
+    except AlsTrainingInProgress:
+        LOG.info("scheduled_als_training_skipped reason=another_training_is_running")
+        return {"skipped": True, "reason": "training_in_progress"}
+
+
+@celery_app.task(
+    name="recommendation.regenerate_with_als",
+    bind=True,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def regenerate_recommendation_with_als_task(
+    self,
+    user_id: int,
+    request_id: str,
+    exclude_request_id: str | None = None,
+) -> dict:
+    """Train a new global ALS batch, then publish a fresh list for one user."""
+    UUID(request_id)
+    if exclude_request_id:
+        UUID(exclude_request_id)
+    try:
+        self.update_state(state="PROGRESS", meta={"phase": "training"})
+        with _als_training_lock(blocking=False):
+            manifest = _run_als_training()
+            self.update_state(state="PROGRESS", meta={"phase": "generating_recommendation"})
+            result = asyncio.run(_generate(user_id, request_id, exclude_request_id))
+            return {**result, "als_batch_id": manifest["batch_id"]}
+    finally:
+        _release_als_regeneration_reservation(request_id)

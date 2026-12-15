@@ -20,6 +20,7 @@
       topPage: 1,           // 全部影片分页
       heroTimer: null,
       recommendationRefresh: null,
+      recommendationAlsJob: false,
       cleanup: []           // 视图清理函数
     },
 
@@ -1762,7 +1763,7 @@
         </div>
         <div class="rec-grid-head">
           <h2 class="section-title">完整 Top ${items.length} 推荐影片矩阵</h2>
-          <button type="button" class="btn-ghost sm" id="recRegenBtn">🔄 重新生成</button>
+          <button type="button" class="btn-ghost sm" id="recRegenBtn">🔄 换一批（重新训练 ALS）</button>
         </div>
         <div class="rec-grid" id="recGrid">
           ${items.map(it => {
@@ -1833,7 +1834,7 @@
         location.hash = '#/movie/' + c.dataset.id;
       }));
 
-      document.getElementById('recRegenBtn').addEventListener('click', () => this.runSparkFlow(body, true));
+      document.getElementById('recRegenBtn').addEventListener('click', () => this.runSparkFlow(body, true, true));
 
       /* 曝光事件：进入可视区域后记录 */
       if (Net.mode === 'real' && this.recRequestId) {
@@ -1875,12 +1876,19 @@
     },
 
     /* Spark 三步加载动效 + 生成推荐 */
-    async runSparkFlow(bodyEl, reload) {
+    async runSparkFlow(bodyEl, reload, forceAls = false) {
       if (!this.requireAuth()) return;
+      if (this.state.recommendationAlsJob) {
+        UI.toast('已有推荐计算任务正在运行', 'warn');
+        return;
+      }
+      this.state.recommendationAlsJob = true;
       const layer = document.getElementById('sparkLayer');
       const steps = layer.querySelectorAll('.spark-step');
       const bar = document.getElementById('sparkProgressBar');
       layer.hidden = false;
+      const title = layer.querySelector('.spark-title');
+      if (title) title.textContent = forceAls ? '正在重新训练 ALS 并生成新推荐' : '正在为您更新推荐列表';
       steps.forEach(s => s.classList.remove('done', 'active'));
       bar.style.width = '0%';
 
@@ -1897,7 +1905,7 @@
       const t0 = Date.now();
       const ticker = setInterval(() => {
         const el = Date.now() - t0;
-        bar.style.width = Math.min(100, el / total * 100) + '%';
+        bar.style.width = Math.min(forceAls ? 92 : 100, el / total * 100) + '%';
       }, 50);
 
       /* 真实模式：并行调用生成接口 */
@@ -1905,47 +1913,77 @@
       let genResult = null;
       let genPromise = Promise.resolve();
       if (Net.mode === 'real') {
-        genPromise = Api.generateRecommend().then(result => { genResult = result; })
+        const submit = forceAls
+          ? Api.regenerateRecommendWithAls(this.recRequestId)
+          : Api.generateRecommend();
+        genPromise = submit.then(result => { genResult = result; })
           .catch(e => { genError = e; });
       } else {
-        genPromise = Api.generateRecommend().then(result => { genResult = result; })
+        genPromise = Api.regenerateRecommendWithAls(this.recRequestId).then(result => { genResult = result; })
           .catch(e => { genError = e; });
       }
 
-      setTimeout(() => mark(2, false), t1);
-      setTimeout(() => mark(3, false), t1 + t2);
+      if (!forceAls) {
+        setTimeout(() => mark(2, false), t1);
+        setTimeout(() => mark(3, false), t1 + t2);
+      }
       const done = async () => {
         clearInterval(ticker);
-        bar.style.width = '100%';
-        mark(4, true);
+        if (!forceAls) {
+          bar.style.width = '100%';
+          mark(4, true);
+        }
         await genPromise;
 
+        let taskStatus = null;
         if (!genError) {
           /* 提交成功（202）：轮询任务状态直到完成（动效保持显示） */
           if (genResult && genResult.task_id) {
             const step3 = layer.querySelector('.spark-step[data-step="3"] span:last-child');
-            if (step3) step3.textContent = '正在从 50,581 部影片中匹配 Top 10 推荐结果…（任务 ' + genResult.task_id.slice(0, 8) + '）';
+            if (step3) step3.textContent = forceAls
+              ? '正在训练全量 ALS 模型并生成您的新推荐…（任务 ' + genResult.task_id.slice(0, 8) + '）'
+              : '正在从离线候选中生成 Top 20 推荐…（任务 ' + genResult.task_id.slice(0, 8) + '）';
             let state = null;
-            const deadline = Date.now() + 90000;
+            const deadline = Date.now() + (forceAls ? 9 * 60 * 60 * 1000 : 90000);
             while (Date.now() < deadline) {
               try {
                 const t = await Api.recommendTask(genResult.task_id);
+                taskStatus = t;
                 state = t.state;
+                if (forceAls && t.progress && t.progress.phase === 'generating_recommendation') {
+                  mark(3, false);
+                } else if (forceAls) {
+                  mark(2, false);
+                }
                 if (state === 'SUCCESS' || state === 'FAILURE') break;
               } catch (e) {
                 /* 任务状态过期(404)时直接查结果 */
                 break;
               }
-              await new Promise(r => setTimeout(r, 1500));
+              await new Promise(r => setTimeout(r, forceAls ? 5000 : 1500));
             }
             if (state === 'FAILURE') {
-              UI.toast('推荐任务执行失败，请稍后重试', 'warn');
+              UI.toast(forceAls ? 'ALS 训练或推荐生成失败，已保留当前推荐列表' : '推荐任务执行失败，请稍后重试', 'warn');
+            }
+            if (state === 'SUCCESS' && forceAls) {
+              bar.style.width = '100%';
+              mark(4, true);
             }
           }
         }
 
+        if (forceAls && (genError || !taskStatus || taskStatus.state !== 'SUCCESS')) {
+          await new Promise(r => setTimeout(r, 300));
+          layer.hidden = true;
+          this.state.recommendationAlsJob = false;
+          if (genError) UI.toast(genError.detail || 'ALS 换批任务提交失败，当前列表已保留', 'warn');
+          else if (!taskStatus || taskStatus.state !== 'FAILURE') UI.toast('ALS 任务未能确认完成，当前列表已保留', 'warn');
+          return;
+        }
+
         await new Promise(r => setTimeout(r, 500));
         layer.hidden = true;
+        this.state.recommendationAlsJob = false;
         if (genError) {
           UI.toast(genError.detail || '推荐生成失败', 'warn');
           if (genError.status === 503) {
@@ -1956,9 +1994,11 @@
         }
         if (bodyEl) {
           try {
-            let bag = await Api.recommendResult();
+            let bag = forceAls && taskStatus && taskStatus.result
+              ? { request_id: taskStatus.result.request_id, items: taskStatus.result.items || [] }
+              : await Api.recommendResult();
             if (genResult && genResult.request_id) {
-              bag = await this.waitForRecommendationRequest(genResult.request_id, bag);
+              if (!forceAls) bag = await this.waitForRecommendationRequest(genResult.request_id, bag);
               if (bag && bag.request_id === genResult.request_id) {
                 UI.toast('推荐列表已更新，正在为您呈现结果', 'ok');
               }
@@ -1992,7 +2032,7 @@
           }
         }
       };
-      setTimeout(done, total + 200);
+      setTimeout(done, forceAls ? 0 : total + 200);
     },
 
     /* ================= 全部影片（原高分口碑榜） ================= */

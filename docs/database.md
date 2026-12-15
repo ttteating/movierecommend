@@ -3,6 +3,19 @@
 
 升级备注：`user`、`adminuser` 的 `token_version` 由 `backend/migrations/0003_auth_token_version.sql` 在字段缺失时添加；API 启动不会自动执行此迁移。执行及验证说明见 `docs/mock-data-run.md` 的“数据库结构升级提示”。
 
+只读报表视图由 `backend/migrations/0009_reporting_views.sql` 创建，不映射到 Tortoise ORM，也不会被现有 API 自动调用。该脚本使用 `SQL SECURITY INVOKER`，查询者仍受自身数据库授权限制；需在目标 MySQL 数据库确认 schema 已包含推荐、审计等相关表后手动执行。脚本可重复执行；如需回滚，按脚本末尾注释中的顺序删除视图。
+
+| 视图 | 用途与口径 |
+|---|---|
+| `v_movie_rating_summary` | 每部有效电影的站内评分人数和平均分；排除软删除用户及电影，没有有效评分的电影仍返回，人数为 0、平均分为 NULL。 |
+| `v_comment_moderation_summary` | 未软删除评论按 `moderation_status` 的数量汇总。 |
+| `v_report_status_summary` | 关联评论和举报用户均未软删除的举报按状态汇总。 |
+| `v_favorite_status_summary` | 用户、电影和收藏均有效时，按收藏状态汇总。 |
+| `v_recommendation_event_detail` | 推荐事件明细，附带请求、用户、电影、位置、来源、算法版本和生成时间；排除软删除用户和电影。时间范围由查询方对 `event_created_at` 筛选。 |
+| `v_admin_operation_summary` | 按管理员和操作类型汇总日志数量及首末操作时间；保留已软删除管理员的历史日志，并标记其删除时间。 |
+
+这些视图是普通 MySQL 视图，不物化或缓存统计结果。它们适用于数据库侧只读查询；应用 API 不会因视图创建而自动改变。查询方仍应按需要限制时间范围，尤其是推荐事件明细和长期保留的管理员日志。
+
 ## 约定
 - 数据库为 MySQL 8.0.42，表使用 InnoDB。新建业务表使用 `utf8mb4_0900_ai_ci`；沿用旧 schema 的 `user`、`movieinfo`、`personalratings`、`recommendresult` 仍然为 `utf8mb3_general_ci`。`user.active_username` 生成列单独使用 `utf8mb4_0900_ai_ci`，因此索引唯一性大小写不敏感。旧表字符集后续如需统一，应单独评估字符转换和索引影响。
 - `DATETIME(6)` 本身不带时区。应用通过 Tortoise `use_tz=True`、`timezone="UTC"` 统一按 UTC 写入和读取；Unix 时间戳需要先转换为 UTC，再写入 `rated_at` 或者对应的 UTC 时间列。

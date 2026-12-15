@@ -1,6 +1,6 @@
 # 电影推荐系统 API 契约
 
-本文按当前 FastAPI OpenAPI 中注册的接口整理，供前端联调。接口实现是请求和响应的实际依据；未注册为 HTTP 路由的数据分析能力不属于本契约。当前 OpenAPI 包含 53 个 method/path 操作（含 `GET /`）。
+本文按当前 FastAPI OpenAPI 中注册的接口整理，供前端联调。接口实现是请求和响应的实际依据；未注册为 HTTP 路由的数据分析能力不属于本契约。当前 OpenAPI 包含 54 个 method/path 操作（含 `GET /`）。
 
 ## 连接与通用约定
 
@@ -53,6 +53,7 @@
 | PUT | `/api/comments/admin/reports/{reportid}` | 管理员 | 处理举报 |
 | DELETE | `/api/comments/admin/{commentid}` | 管理员 | 管理员软删除评论 |
 | POST | `/api/recommend/generate` | 用户 | 提交推荐任务 |
+| POST | `/api/recommend/regenerate-als` | 用户 | 异步触发全量 ALS 训练并生成本人新推荐 |
 | GET | `/api/recommend/result` | 用户 | 查询当前用户推荐结果 |
 | GET | `/api/recommend/result/{userid}` | 用户，仅本人 | 按用户 ID 查询推荐结果 |
 | GET | `/api/recommend/task/{task_id}` | 用户，仅本人 | 查询推荐任务状态 |
@@ -152,6 +153,8 @@
 ### 推荐
 
 **生成推荐** `POST /api/recommend/generate`：用户 Bearer token，无请求体。成功 HTTP `202`，返回 `request_id`、Celery `task_id`。队列不可用返回 `503`。
+
+**ALS 换一批** `POST /api/recommend/regenerate-als`：用户 Bearer token。请求体可省略，或传 `{"exclude_request_id":"<当前推荐批次 ID>"}`；该批次必须属于当前用户。成功 HTTP `202`，返回 `request_id` 和 `task_id`。任务运行现有完整离线训练，发布新候选后只为当前用户生成推荐，并排除指定旧批次中的电影。ALS 训练或换批任务运行期间再次提交会返回 `409`；若请求与定时训练并发，任务使用全局 Redis 锁避免重叠训练。任务状态仍通过 `GET /api/recommend/task/{task_id}` 查询，执行中返回 `PROGRESS` 和阶段信息。失败时保留此前推荐结果；训练由 Celery worker 执行，不占用 HTTP 请求。
 
 **查询结果** `GET /api/recommend/result` 查询当前用户；`GET /api/recommend/result/{userid}` 只允许查询自己的 ID，否则 `403`。尚无结果时返回空 `items` 和空 `request_id`。结果项包含 `movieid,moviename,picture,position,prediction_score,recommendation_source`。列表最多 20 项，候选不足时可以少于 20。`prediction_score` 是 0–1 的本列表排序分，不是电影评分、ALS 原始分或匹配概率；来源为 `als_rerank`、`popular_fallback`，旧批次标记为 `legacy` 且不展示分数。
 
